@@ -540,3 +540,76 @@ def test_parse_peel_refuses_ambiguity_and_absence():
     assert got is None and kind == "ambiguous" and problems
     got, kind, problems = gate.parse_peel("")
     assert got is None and kind == "absent" and problems
+
+
+# --------------------------------------------------------------------------------------
+# A skip that exists on master today, pinned so the allowlist cannot rot silently.
+#
+# tests/unit/test_catalog_comments.py (master 32b0b6c) skips with
+# "PyODPS lacks per-client retry controls" when the installed PyODPS has no per-client
+# retry control. That is a unit-level capability probe, not live MaxCompute evidence, so
+# the manual publish path accepts it - but only because the reason is named in the
+# workflow. This case keeps that coupling honest: it is the same class of defect that
+# made the gate refuse a genuinely passing report in review round 3, arriving from a
+# direction nobody was looking at.
+# --------------------------------------------------------------------------------------
+
+PYODPS_RETRY_SKIP = "PyODPS lacks per-client retry controls"
+
+
+def _generate_unit_shape_skip_report(tmp):
+    """One pass plus one conditional skip, written by the installed pytest."""
+    source = os.path.join(tmp, "test_skip_probe.py")
+    with open(source, "w", encoding="utf-8") as handle:
+        handle.write(
+            "import pytest\n\n\n"
+            "@pytest.mark.skipif(not hasattr(object(), 'with_retry_enabled'), reason=%r)\n"
+            "def test_needs_retry_control():\n    assert True\n\n\n"
+            "def test_real():\n    assert True\n" % PYODPS_RETRY_SKIP
+        )
+    xml = os.path.join(tmp, "report-unit.xml")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "test_skip_probe.py",
+            "--junitxml=" + xml,
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=tmp,
+    )
+    assert os.path.isfile(xml), proc.stdout + proc.stderr
+    return xml, proc
+
+
+def test_capability_probe_skip_is_refused_unnamed_and_accepted_when_named():
+    tmp = tempfile.mkdtemp(prefix="gate-unit-skip-")
+    xml, proc = _generate_unit_shape_skip_report(tmp)
+    assert proc.returncode == 0, proc.stdout
+    text = open(xml, encoding="utf-8").read()
+    assert PYODPS_RETRY_SKIP in text, text
+    assert "skipped" in text, text
+
+    refused = _run(["functional", "--xml", xml, "--min-passed", "1"])
+    assert refused.returncode == 1, (
+        "gate accepted a skip no one approved:\n" + refused.stdout + refused.stderr
+    )
+    assert "--allow-skip" in refused.stdout + refused.stderr
+
+    accepted = _run(
+        [
+            "functional",
+            "--xml",
+            xml,
+            "--min-passed",
+            "1",
+            "--allow-skip",
+            PYODPS_RETRY_SKIP,
+        ]
+    )
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr

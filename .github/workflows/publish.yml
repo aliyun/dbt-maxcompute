@@ -200,12 +200,17 @@ jobs:
           # Unit-test skips are environment-shaped (optional dependency absent, library
           # layout differs), so each accepted reason is named here. An unexplained skip
           # still fails the run, and the functional report below has no allowlist at all.
+          # Re-derive this list against the tag being published with
+          #   git grep -n 'pytest.skip\|skipif' tests/unit tests/unit_test
+          # - as of master 32b0b6c the reasons come from test_credential_error_not_masked.py,
+          # test_catalog_comments.py and this suite's own PyYAML probe.
           python scripts/publish_gate.py functional --xml report-unit.xml --min-passed 1 \
             --allow-skip "alibabacloud-credentials not importable" \
             --allow-skip "legacy get_credentials() shape" \
             --allow-skip "real client failed differently" \
             --allow-skip "credentials resolve here" \
-            --allow-skip "shared gating module needs PyYAML"
+            --allow-skip "shared gating module needs PyYAML" \
+            --allow-skip "PyODPS lacks per-client retry controls"
           # No --allow-skip here: none of these three suites has a capability skip today,
           # so a skipped case in any of them means the live set did not run.
           python scripts/publish_gate.py functional --xml report-functional.xml \
