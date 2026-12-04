@@ -101,6 +101,7 @@ class MaxComputeCredentials(Credentials):
     # stay unreadable after the metadata retries fail the catalog instead of being
     # skipped with a warning.
     catalog_strict_metadata: bool = False
+    catalog_comments: bool = True
 
     # auth config: All configuration items supported by alibabacloud_credentials
     # It should be noted that in order to avoid ambiguity,
