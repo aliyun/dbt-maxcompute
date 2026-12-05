@@ -11,6 +11,7 @@ from odps.rest import RestClient
 from requests.exceptions import ReadTimeout
 
 from dbt.adapters.maxcompute.catalog_comments import persist_table_comments
+from dbt.adapters.maxcompute.credentials import MaxComputeCredentials
 from dbt.adapters.maxcompute.impl import MaxComputeAdapter
 from dbt.adapters.maxcompute.relation import MaxComputeRelation
 
@@ -141,12 +142,32 @@ def test_catalog_without_per_client_retry_control_keeps_sql_path():
     client.put.assert_not_called()
 
 
-def test_epv2_project_does_not_route_to_catalog_rest():
+@pytest.mark.parametrize(
+    ("profile_options", "external", "use_catalog"),
+    [({}, True, False), ({"catalog_comments": False}, False, False), ({}, False, True)],
+)
+def test_comment_routing_respects_profile_and_catalog_type(
+    profile_options, external, use_catalog, catalog
+):
     adapter = object.__new__(MaxComputeAdapter)
-    adapter.is_external_catalog_project = Mock(return_value=True)
-    adapter.get_odps_client = Mock()
-    assert not adapter.persist_table_comments_via_catalog(TABLE, "new table", {})
-    adapter.get_odps_client.assert_not_called()
+    adapter.config = SimpleNamespace(
+        credentials=MaxComputeCredentials.from_dict(
+            {
+                "endpoint": "https://odps.example",
+                "project": TABLE.database,
+                "schema": TABLE.schema,
+                **profile_options,
+            }
+        )
+    )
+    adapter.is_external_catalog_project = Mock(return_value=external)
+    adapter.get_odps_client = Mock(return_value=SimpleNamespace(catalog_rest=catalog))
+
+    assert adapter.persist_table_comments_via_catalog(TABLE, "old table", {}) is use_catalog
+    assert adapter.get_odps_client.called is use_catalog
+    assert catalog.get.called is use_catalog
+    if profile_options:
+        adapter.is_external_catalog_project.assert_not_called()
 
 
 def test_catalog_get_failure_keeps_sql_path(catalog, catalog_writer):

@@ -66,6 +66,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   microbatch model's own SELECT is too late) and partition on it as `timestamp`.
   See `docs/microbatch-support.md`.
 
+## [1.12.2b3] — 2026-12-04 (preview)
+
+### Fixed
+
+- Inline column comments when creating or fully refreshing native incremental SQL
+  models with enforced contracts and column documentation enabled.
+- Allow targets with no CatalogAPI connectivity to set `catalog_comments: false`
+  in `profiles.yml` and use SQL for comment updates without waiting for CatalogAPI.
+
 ## [1.12.2b2] — 2026-11-25 (preview)
 
 ### Changed
