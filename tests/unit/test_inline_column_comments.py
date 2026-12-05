@@ -251,7 +251,9 @@ def test_ambiguous_pyodps_column_schema_uses_post_create_docs():
         ("table", False, True, True),
         ("table", False, False, False),
         ("table", True, True, False),
-        ("incremental", False, True, False),
+        ("incremental", False, True, True),
+        ("incremental", False, False, False),
+        ("incremental", True, True, False),
         ("snapshot", False, True, False),
     ],
 )
@@ -291,7 +293,8 @@ def test_non_contract_table_keeps_legacy_comments_when_persist_docs_is_off():
     assert "id bigint COMMENT 'Customer ID'" in " ".join(ddl.split())
 
 
-def test_native_contract_table_reads_column_metadata_once():
+@pytest.mark.parametrize("materialized", ["table", "incremental"])
+def test_native_contract_table_reads_column_metadata_once(materialized):
     adapter = adapter_for_docs()
     adapter.get_columns_in_relation = MacroMock(
         return_value=[
@@ -305,7 +308,7 @@ def test_native_contract_table_reads_column_metadata_once():
     macros = render_macros(
         PERSIST_DOCS,
         adapter=adapter,
-        config=model_config("table", enforced=True),
+        config=model_config(materialized, enforced=True),
         model=CONTRACT_DOCS,
     )
 
@@ -332,7 +335,9 @@ def test_native_contract_table_reads_column_metadata_once():
     [
         ("seed", "sql", False, False, TABLE),
         ("snapshot", "sql", True, False, TABLE),
-        ("incremental", "sql", True, False, TABLE),
+        ("incremental", "sql", False, False, TABLE),
+        ("incremental", "sql", True, True, TABLE),
+        ("incremental", "python", True, False, TABLE),
         ("table", "sql", False, False, TABLE),
         ("table", "python", True, False, TABLE),
         ("table", "sql", True, True, TABLE),

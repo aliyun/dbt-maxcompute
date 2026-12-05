@@ -1267,6 +1267,8 @@ class MaxComputeAdapter(SQLAdapter):
         description: Optional[str],
         column_dict: Dict[str, Dict[str, Any]],
     ) -> bool:
+        if not self.config.credentials.catalog_comments:
+            return False
         project = relation.database
         try:
             if not project or self.is_external_catalog_project(project):

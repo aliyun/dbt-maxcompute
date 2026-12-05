@@ -10,7 +10,7 @@
 {% macro maxcompute__should_inline_column_docs(relation_type, database) -%}
   {%- set materialized = config.get('materialized') -%}
   {%- set view_model = materialized == 'view' and relation_type == 'view' and not config.get('sql_header') -%}
-  {%- set contract_table = materialized == 'table' and relation_type == 'table'
+  {%- set contract_table = materialized in ('table', 'incremental') and relation_type == 'table'
       and model['language'] == 'sql' and config.get('contract').enforced -%}
   {%- do return(
       (view_model or contract_table)
