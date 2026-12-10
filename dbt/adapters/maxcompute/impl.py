@@ -84,6 +84,7 @@ class MaxComputeConfig(AdapterConfig):
     partitionColumns: Optional[List[Dict[str, str]]] = None
     partitions: Optional[List[str]] = None
     partition_values: Optional[Dict[str, str | int]] = None
+    merge_update_condition: Optional[str] = None
 
     primaryKeys: Optional[List[Dict[str, str]]] = None
     sqlHints: Optional[Dict[str, str]] = None
