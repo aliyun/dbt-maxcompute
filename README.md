@@ -232,6 +232,24 @@ produce the same shape and behave the same way here. A hook is only visible to
 later statements once its own job finishes -- there is no rollback point, so a
 failing model leaves whatever its earlier hooks already wrote.
 
+#### Compact an automatic partition on demand
+
+Use the built-in macro as a model post-hook. It reads the partition column name
+from the target table, including any custom name on an automatically partitioned
+table. The target must be transactional with one partition column.
+
+```sql
+{{ config(post_hook="{{ dbt.compact_partition(this, var('compact_partition', none)) }}") }}
+```
+
+Pass an existing partition value as a string to run `COMPACT MAJOR` after the
+model writes. An omitted or null value skips compaction. Use the actual stored
+value for the table's partition granularity.
+
+```bash
+dbt run --select core_header --vars '{"compact_partition":"2026-01-01"}'
+```
+
 ### MaxQA (Interactive Query Acceleration)
 
 MaxQA (MCQA V2) is MaxCompute's interactive query acceleration engine. It provides significantly faster execution for suitable workloads — queries that take 30+ seconds in offline mode can often complete in under 5 seconds with MaxQA.
