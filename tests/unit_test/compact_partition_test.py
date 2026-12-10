@@ -42,7 +42,9 @@ def test_compacts_only_the_partition_from_metadata(target, partition_column):
 def test_invalid_values_fail_before_metadata_lookup(target, partition_value):
     adapter, relation, _, _ = target
 
-    with pytest.raises(DbtRuntimeError, match="expects an existing time partition value as a string"):
+    with pytest.raises(
+        DbtRuntimeError, match="expects an existing time partition value as a string"
+    ):
         MaxComputeAdapter.compact_partition(adapter, relation, partition_value)
 
     adapter.get_odps_table_by_relation.assert_not_called()
@@ -60,7 +62,10 @@ def test_missing_partition_is_not_submitted(target):
 
 @pytest.mark.parametrize(
     ("task_results", "message"),
-    [({"compact_task": "ODPS-0123456 failed"}, "ODPS-0123456"), ({}, "missing compaction task result")],
+    [
+        ({"compact_task": "ODPS-0123456 failed"}, "ODPS-0123456"),
+        ({}, "missing compaction task result"),
+    ],
 )
 def test_compaction_task_errors_fail_the_hook(target, task_results, message):
     adapter, relation, _, instance = target

@@ -1183,19 +1183,25 @@ class MaxComputeAdapter(SQLAdapter):
         if not isinstance(partition_value, str) or not re.fullmatch(
             r"[0-9][0-9TtZz:+. -]*", partition_value
         ):
-            raise DbtRuntimeError("compact_partition expects an existing time partition value as a string")
+            raise DbtRuntimeError(
+                "compact_partition expects an existing time partition value as a string"
+            )
 
         table = self.get_odps_table_by_relation(relation)
-        partitions = table.table_schema.partitions if table is not None else []
-        if len(partitions) != 1 or not table.is_transactional:
+        if table is None or not table.is_transactional or len(table.table_schema.partitions) != 1:
             raise DbtRuntimeError(
                 f"compact_partition requires a transactional table with one partition column: {relation}"
             )
 
-        partition_column = partitions[0].name
-        parts = (relation.project, relation.schema, relation.identifier)
-        if any(not part or not re.fullmatch(r"[^\W\d]\w*", part) for part in (*parts, partition_column)):
-            raise DbtRuntimeError("compact_partition requires unquoted project, schema, table, and partition identifiers")
+        partition_column = table.table_schema.partitions[0].name
+        parts = (relation.project or "", relation.schema or "", relation.identifier or "")
+        if any(
+            not part or not re.fullmatch(r"[^\W\d]\w*", part)
+            for part in (*parts, partition_column)
+        ):
+            raise DbtRuntimeError(
+                "compact_partition requires unquoted project, schema, table, and partition identifiers"
+            )
         partition = PartitionSpec({partition_column: partition_value})
         if not table.exist_partition(partition):
             raise DbtRuntimeError(f"Partition {partition} does not exist on {relation}")
@@ -1211,7 +1217,9 @@ class MaxComputeAdapter(SQLAdapter):
         errors = sorted(set(re.findall(r"\bODPS-\d+\b", "\n".join(map(str, results.values())))))
         if errors or not results:
             detail = ", ".join(errors) if errors else "missing compaction task result"
-            raise DbtRuntimeError(f"COMPACT MAJOR failed for {relation}, {partition}, instance {instance.id}: {detail}")
+            raise DbtRuntimeError(
+                f"COMPACT MAJOR failed for {relation}, {partition}, instance {instance.id}: {detail}"
+            )
         logger.info(f"Compacted {relation} partition {partition}, instance {instance.id}")
 
     @available
