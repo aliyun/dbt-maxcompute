@@ -29,7 +29,7 @@ from dbt_common.contracts.constraints import ConstraintType
 from dbt_common.exceptions import DbtRuntimeError, MacroArgTypeError
 from odps import ODPS
 from odps.errors import ODPSError, NoSuchObject
-from odps.types import Char, validate_value
+from odps.types import Char, PartitionSpec, validate_value
 from odps.utils import escape_odps_string
 
 from dbt.adapters.maxcompute import MaxComputeConnectionManager
@@ -84,6 +84,7 @@ class MaxComputeConfig(AdapterConfig):
     partitionColumns: Optional[List[Dict[str, str]]] = None
     partitions: Optional[List[str]] = None
     partition_values: Optional[Dict[str, str | int]] = None
+    merge_update_condition: Optional[str] = None
 
     primaryKeys: Optional[List[Dict[str, str]]] = None
     sqlHints: Optional[Dict[str, str]] = None
@@ -1176,6 +1177,50 @@ class MaxComputeAdapter(SQLAdapter):
     @available
     def parse_partition_by(self, raw_partition_by: Any) -> Optional[PartitionConfig]:
         return PartitionConfig.parse(raw_partition_by)
+
+    @available.parse_none
+    def compact_partition(self, relation: MaxComputeRelation, partition_value: str) -> None:
+        if not isinstance(partition_value, str) or not re.fullmatch(
+            r"[0-9][0-9TtZz:+. -]*", partition_value
+        ):
+            raise DbtRuntimeError(
+                "compact_partition expects an existing time partition value as a string"
+            )
+
+        table = self.get_odps_table_by_relation(relation)
+        if table is None or not table.is_transactional or len(table.table_schema.partitions) != 1:
+            raise DbtRuntimeError(
+                f"compact_partition requires a transactional table with one partition column: {relation}"
+            )
+
+        partition_column = table.table_schema.partitions[0].name
+        parts = (relation.project or "", relation.schema or "", relation.identifier or "")
+        if any(
+            not part or not re.fullmatch(r"[^\W\d]\w*", part)
+            for part in (*parts, partition_column)
+        ):
+            raise DbtRuntimeError(
+                "compact_partition requires unquoted project, schema, table, and partition identifiers"
+            )
+        partition = PartitionSpec({partition_column: partition_value})
+        if not table.exist_partition(partition):
+            raise DbtRuntimeError(f"Partition {partition} does not exist on {relation}")
+
+        # PyODPS recognizes this command only when ALTER starts the statement,
+        # so submit it directly without a dbt query comment.
+        sql = f"ALTER TABLE {'.'.join(parts)} PARTITION ({partition}) COMPACT MAJOR"
+        instance = self.get_odps_client().execute_sql(
+            sql, hints={"odps.merge.task.mode": "service"}, default_schema=relation.schema
+        )
+        results = instance.get_task_results()
+        # The outer instance can succeed while its service task reports an error.
+        errors = sorted(set(re.findall(r"\bODPS-\d+\b", "\n".join(map(str, results.values())))))
+        if errors or not results:
+            detail = ", ".join(errors) if errors else "missing compaction task result"
+            raise DbtRuntimeError(
+                f"COMPACT MAJOR failed for {relation}, {partition}, instance {instance.id}: {detail}"
+            )
+        logger.info(f"Compacted {relation} partition {partition}, instance {instance.id}")
 
     @available
     @classmethod

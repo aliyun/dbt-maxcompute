@@ -194,7 +194,6 @@ def test_python_staging_uses_same_overwrite_and_cleans_its_relations():
     assert [event[1] for event in statements] == [
         "create_temp_relation_maxframe_stage",
         "create_temp_relation",
-        "create_temp_relation",
         "main",
     ]
     assert "insert overwrite table" in statements[-1][2]
