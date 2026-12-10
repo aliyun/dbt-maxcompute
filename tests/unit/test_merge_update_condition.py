@@ -90,3 +90,24 @@ def test_invalid_merge_condition_config_fails_before_build(config, external, mes
     )
     with pytest.raises(CompilationError, match=message):
         materialization()
+
+
+def test_merge_reuses_existing_staging_relation_without_sending_empty_sql():
+    statements = []
+    context = {
+        "adapter": SimpleNamespace(
+            get_incremental_strategy_macro=lambda *_: lambda _: "merge SQL"
+        ),
+        "context": {},
+        "statement": lambda name, caller: statements.append((name, caller())) or "",
+        "mc_expand_target_column_types": lambda *_: None,
+        "return": return_from_macro,
+    }
+    build = load_macro(
+        INCREMENTAL_MACROS / "incremental.sql", "mc_generate_incremental_build_sql", context
+    )
+
+    assert build(
+        "merge", "stage", "target", "select 1", "id", None, None, [], True, None, None
+    ) == ("merge SQL")
+    assert statements == []

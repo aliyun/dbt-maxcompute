@@ -286,11 +286,11 @@
         temp_relation, target_relation, sql, unique_key, partition_by, partitions, dest_columns, temp_relation_exists, tblproperties
     ) %}
   {% else %} {# strategy == 'dbt origin' #}
-    {%- call statement('create_temp_relation') -%}
-      {% if not temp_relation_exists %}
-          {{ create_table_as_internal(True, temp_relation, sql, True, partition_config=partition_by, tblproperties=tblproperties) }}
-      {% endif %}
-    {%- endcall -%}
+    {% if not temp_relation_exists %}
+      {%- call statement('create_temp_relation') -%}
+        {{ create_table_as_internal(True, temp_relation, sql, True, partition_config=partition_by, tblproperties=tblproperties) }}
+      {%- endcall -%}
+    {% endif %}
     {#-- Same widening as above, at the point the strategies that build their own temp
          (merge / delete+insert / append) have one. --#}
     {% do mc_expand_target_column_types(temp_relation, target_relation) %}
