@@ -1,6 +1,18 @@
 
 {% materialization incremental, adapter='maxcompute', supported_languages=['sql', 'python'] -%}
-  {% if adapter.is_external_catalog_project(this.database) %}
+  {%- set incremental_strategy = config.get('incremental_strategy') or 'merge' -%}
+  {%- set merge_update_condition = config.get('merge_update_condition') -%}
+  {%- set is_external_catalog = adapter.is_external_catalog_project(this.database) -%}
+  {% if merge_update_condition is not none %}
+    {% if merge_update_condition is not string or not merge_update_condition|trim %}
+      {% do exceptions.raise_compiler_error("merge_update_condition must be a non-empty SQL expression") %}
+    {% endif %}
+    {% if is_external_catalog or incremental_strategy != 'merge' or not config.get('unique_key') %}
+      {% do exceptions.raise_compiler_error("merge_update_condition requires a native MaxCompute incremental model with the merge strategy and a unique_key") %}
+    {% endif %}
+  {% endif %}
+
+  {% if is_external_catalog %}
     {% do return(mc_epv2_incremental(this.incorporate(type='table'), sql)) %}
   {% endif %}
 
@@ -18,7 +30,6 @@
   {#-- MaxCompute MERGE and the existing SQL incremental contract require a --#}
   {#-- transactional target. Keep Python-created relations consistent.       --#}
   {%- set is_transactional = true -%}
-  {%- set incremental_strategy = config.get('incremental_strategy') or 'merge' -%}
   {%- set sql_hints = config.get('sql_hints', none) -%}
   {%- set sql_header = merge_sql_hints_and_header(sql_hints, config.get('sql_header', none)) -%}
 
@@ -275,11 +286,11 @@
         temp_relation, target_relation, sql, unique_key, partition_by, partitions, dest_columns, temp_relation_exists, tblproperties
     ) %}
   {% else %} {# strategy == 'dbt origin' #}
-    {%- call statement('create_temp_relation') -%}
-      {% if not temp_relation_exists %}
-          {{ create_table_as_internal(True, temp_relation, sql, True, partition_config=partition_by, tblproperties=tblproperties) }}
-      {% endif %}
-    {%- endcall -%}
+    {% if not temp_relation_exists %}
+      {%- call statement('create_temp_relation') -%}
+        {{ create_table_as_internal(True, temp_relation, sql, True, partition_config=partition_by, tblproperties=tblproperties) }}
+      {%- endcall -%}
+    {% endif %}
     {#-- Same widening as above, at the point the strategies that build their own temp
          (merge / delete+insert / append) have one. --#}
     {% do mc_expand_target_column_types(temp_relation, target_relation) %}

@@ -369,6 +369,32 @@ the returned DataFrame before writing each batch. For what a `microbatch` batch
 actually writes - partition scoping, replay, late data, and the profile
 `timezone` dependency - see [Microbatch models](docs/microbatch-support.md).
 
+For a native MaxCompute incremental model using `merge` and a `unique_key`,
+set `merge_update_condition` to update matched rows only when a SQL condition
+is true. For example, a model that replays previously loaded order rows can
+compare the relevant business columns with MaxCompute's NULL-safe equality
+operator:
+
+```sql
+{{ config(
+    materialized='incremental',
+    incremental_strategy='merge',
+    unique_key='order_id',
+    merge_update_condition="""
+        NOT (DBT_INTERNAL_SOURCE.amount <=> DBT_INTERNAL_DEST.amount)
+        OR NOT (DBT_INTERNAL_SOURCE.status <=> DBT_INTERNAL_DEST.status)
+    """
+) }}
+
+select * from {{ ref('stg_orders') }}
+```
+
+The condition goes in `WHEN MATCHED AND (...)`. New keys still insert, and
+`merge_update_columns` and `merge_exclude_columns` still control which columns
+are written on update. Include every business field whose changes should
+trigger an update. Omitting the condition updates every matched row as
+before. The condition applies only when an incremental MERGE runs.
+
 Writes are failure-safe: table models and Python full refreshes build an
 intermediate relation and swap it only after the MaxFrame DAG succeeds. Failed
 DAG output relations are removed with bounded retries. Automatic-partition
