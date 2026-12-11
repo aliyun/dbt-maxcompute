@@ -23,6 +23,9 @@ version.  So:
 * the *source* does not have to be transactional - a snapshot only reads from it
   (`TestSnapshotPlainSource` measured a plain source table).
 
+Track current and expired row counts separately. Volatile change inputs
+can create a new version on every run. See [snapshot cost checks](incremental-strategy-costs.md#recognize-costs-outside-the-final-write).
+
 ## Strategies
 
 | strategy | what marks a new version | measured |

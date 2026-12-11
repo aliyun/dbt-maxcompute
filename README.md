@@ -173,9 +173,45 @@ odps.sql.submit.mode: "script"
 odps.sql.python.version: "cp311"
 odps.sql.allow.cartesian: "true"
 odps.sql.allow.schema.evolution: "true"
-odps.table.append2.enable": "true"
+odps.table.append2.enable: "true"
 ```
 You can override these defaults by specifying your own `sql_hints` use model config. Your custom hints will be merged with the defaults — you do not need to repeat the entire list unless you want to change specific values.
+
+### Choose an incremental strategy
+
+The model query controls which rows dbt processes. Built-in incremental
+strategies handle the result as a batch of rows, keys, or whole partitions.
+By default, `merge` updates matching keys even when their values are unchanged.
+Repeating those updates can increase storage and downstream scan bytes.
+See [Incremental strategy costs](docs/incremental-strategy-costs.md) before
+choosing a strategy or replaying a batch.
+
+#### Update matched rows conditionally
+
+For a native MaxCompute incremental model using `merge` and a `unique_key`,
+set `merge_update_condition` (available since `1.12.2b4`) to update matched
+rows only when the condition is true. A model that replays order rows can
+compare its business columns with MaxCompute's NULL-safe equality operator.
+
+```sql
+{{ config(
+    materialized='incremental',
+    incremental_strategy='merge',
+    unique_key='order_id',
+    merge_update_condition="""
+        NOT (DBT_INTERNAL_SOURCE.amount <=> DBT_INTERNAL_DEST.amount)
+        OR NOT (DBT_INTERNAL_SOURCE.status <=> DBT_INTERNAL_DEST.status)
+    """
+) }}
+
+select * from {{ ref('stg_orders') }}
+```
+
+The condition goes in `WHEN MATCHED AND (...)`. New keys still insert, and
+`merge_update_columns` and `merge_exclude_columns` still control which columns
+are written on update. Include every business field whose changes should
+trigger an update. Omitting the condition updates every matched row as
+before. The condition applies only when an incremental MERGE runs.
 
 ### DLF Paimon models on external projects (EP v2)
 
@@ -209,10 +245,10 @@ partition keys can run in parallel.
 ### Model Hooks
 
 `pre-hook` and `post-hook` statements run as ordinary MaxCompute SQL jobs.
-MaxCompute has no transactions, so a hook's `transaction` flag does not open or
-close one -- it decides the order the hooks run in, exactly as on other adapters:
-`transaction: false` pre-hooks run before the rest, and `transaction: false`
-post-hooks run after them, once the scratch relations are gone.
+dbt-maxcompute does not open a transaction across model and hook statements.
+The `transaction` flag controls the execution order. `transaction: false`
+pre-hooks run first, and `transaction: false` post-hooks run after the adapter
+cleans up scratch relations.
 
 ```yaml
 models:
@@ -234,9 +270,12 @@ failing model leaves whatever its earlier hooks already wrote.
 
 #### Compact an automatic partition on demand
 
-Use the built-in macro as a model post-hook. It reads the partition column name
-from the target table, including any custom name on an automatically partitioned
-table. The target must be transactional with one partition column.
+Use the built-in macro (available since `1.12.2b5`) as a model post-hook. It
+reads the partition column name from the target table, including any custom
+name on an automatically partitioned table. The target must be transactional
+with one partition column. Compaction reads and rewrites data using compute
+resources. A failed compaction can fail the dbt run after the model write
+has committed. See [when to compact](docs/incremental-strategy-costs.md#compact-affected-partitions).
 
 ```sql
 {{ config(post_hook="{{ dbt.compact_partition(this, var('compact_partition', none)) }}") }}
@@ -387,35 +426,9 @@ the returned DataFrame before writing each batch. For what a `microbatch` batch
 actually writes - partition scoping, replay, late data, and the profile
 `timezone` dependency - see [Microbatch models](docs/microbatch-support.md).
 
-For a native MaxCompute incremental model using `merge` and a `unique_key`,
-set `merge_update_condition` to update matched rows only when a SQL condition
-is true. For example, a model that replays previously loaded order rows can
-compare the relevant business columns with MaxCompute's NULL-safe equality
-operator:
-
-```sql
-{{ config(
-    materialized='incremental',
-    incremental_strategy='merge',
-    unique_key='order_id',
-    merge_update_condition="""
-        NOT (DBT_INTERNAL_SOURCE.amount <=> DBT_INTERNAL_DEST.amount)
-        OR NOT (DBT_INTERNAL_SOURCE.status <=> DBT_INTERNAL_DEST.status)
-    """
-) }}
-
-select * from {{ ref('stg_orders') }}
-```
-
-The condition goes in `WHEN MATCHED AND (...)`. New keys still insert, and
-`merge_update_columns` and `merge_exclude_columns` still control which columns
-are written on update. Include every business field whose changes should
-trigger an update. Omitting the condition updates every matched row as
-before. The condition applies only when an incremental MERGE runs.
-
-Writes are failure-safe: table models and Python full refreshes build an
-intermediate relation and swap it only after the MaxFrame DAG succeeds. Failed
-DAG output relations are removed with bounded retries. Automatic-partition
+Python table models and Python incremental full refreshes replace the target
+after the MaxFrame DAG succeeds and the intermediate table is ready. The
+adapter uses bounded retries to remove failed DAG outputs. Automatic-partition
 staging tables use lifecycle `1` and are cleaned before reuse and after a
 successful run. Transient DAG transport errors are retried in a new MaxFrame
 session (`maxframe_retries`, default `2`). The compiled Python model is
@@ -573,7 +586,7 @@ Due to MaxCompute engine characteristics, the following limitations apply:
 | Limitation | Description |
 |------------|-------------|
 | **No rowcount support** | MaxCompute does not return the number of affected rows after DML operations. The `rows_affected` field in adapter responses will not be available. |
-| **No transaction support** | MaxCompute does not support traditional database transactions. `BEGIN`, `COMMIT`, and `ROLLBACK` operations are no-ops. |
+| **No dbt-wide transaction** | dbt-maxcompute does not open or commit a transaction across the staging, target write, and hook jobs. Check the warehouse job and target state before retrying a failed run. |
 | **No index DDL** | MaxCompute has no `CREATE INDEX`. dbt accepts an `indexes:` config but the adapter never applies it, so models that rely on it get no index and no warning. |
 | **Incremental full refresh is not atomic** | `dbt run --full-refresh` on an incremental SQL model, including `truncate_insert`, drops the existing table and rebuilds it in place, instead of building a scratch relation and renaming. A build that fails midway leaves the previous version gone. Configure `full_refresh=false` to keep a `truncate_insert` target even during `--full-refresh`. |
 | **Declared-width columns are widened before an incremental write** | MaxCompute truncates an over-long value on insert without failing the job, so dbt-core's column-widening pass has to run *before* the merge, and it now does: `adapter.expand_target_column_types` submits `alter table ... change column` and the target keeps the incoming value. Two kinds of column are left alone because MaxCompute refuses to re-type them at all -- primary key and partition columns -- and a column that keeps a declared width against an unbounded `string` source; both are reported in the run log instead of losing characters quietly. Set `expand_column_types` on a model to choose: `bounded` (default) never drops a declared width, `widen` also turns such a column into unbounded `string` so no value can be lost, `off` restores the previous behaviour of never touching the target schema. Widening cannot be undone: MaxCompute rejects `string -> varchar(n)`. |

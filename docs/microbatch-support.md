@@ -16,6 +16,10 @@ The regressions that hold these statements in place live in
 | `test_microbatch_datetime_event_column.py` | the shape of a batch boundary, and which event-column types can be compared against it |
 | `test_microbatch_failure_retry.py` | what survives a batch that fails, and what `dbt retry` replays |
 
+Budget for staging and partition rewrites on each batch. In SQL, an
+unfiltered parent can be scanned for every window, including replays.
+See [microbatch costs](incremental-strategy-costs.md#microbatch).
+
 ## How a batch is written
 
 dbt-core computes the batch list from `begin`, `batch_size` and the run's event-time window,
