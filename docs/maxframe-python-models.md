@@ -25,7 +25,8 @@ MaxFrame Python models support:
 - automatic time partitions based on `date`, `datetime`, `timestamp`, or
   `timestamp_ntz` columns;
 - `merge`, `append`, `delete+insert`, `insert_overwrite`, and `microbatch`
-  incremental strategies;
+  incremental strategies, plus `truncate_insert` for non-partitioned full
+  replacement ([guide](truncate-insert.md));
 - `on_schema_change`, lifecycle, table properties, SQL hints, and MaxFrame
   quota selection;
 - bounded retries for transient MaxFrame DAG transport failures;
@@ -241,6 +242,10 @@ The returned DataFrame must contain `event_time`. It must not add the generated
 
 ## Incremental models
 
+Budget for the MaxFrame job, SQL staging, and the final target write. Review
+[strategy and replay costs](incremental-strategy-costs.md) before choosing a
+strategy.
+
 Incremental targets are created as transactional MaxCompute tables because
 MaxCompute `MERGE` requires a transactional target.
 
@@ -304,8 +309,8 @@ dbt.config(
 
 ### Insert overwrite
 
-`insert_overwrite` requires `partition_by`. On incremental runs, return only
-the partitions that should be replaced:
+`insert_overwrite` requires `partition_by`. On incremental runs, return the complete
+contents of each partition that should be replaced:
 
 ```python
 def model(dbt, session):
@@ -327,15 +332,15 @@ DataFrame and preserves other target partitions.
 
 ### Microbatch
 
-Microbatch requires `unique_key`, `event_time`, `batch_size`, `begin`, and a
-time `partition_by` configuration whose `granularity` matches `batch_size`:
+Microbatch uses `event_time`, `batch_size`, `begin`, and a time `partition_by`
+configuration whose `granularity` matches `batch_size`. The batch overwrites
+its output partitions. `unique_key` does not deduplicate the batch:
 
 ```python
 def model(dbt, session):
     dbt.config(
         materialized="incremental",
         incremental_strategy="microbatch",
-        unique_key="event_id",
         event_time="event_time",
         batch_size="day",
         begin="2026-08-01",

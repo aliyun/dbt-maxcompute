@@ -59,4 +59,6 @@ select id, name from {{ source('raw', 'users') }}
 
 以上建表属性只在新建表时生效，不会自动转换已有目标表。已有数据需迁移或重建时，应先确认数据保留方案。
 
+选择增量策略前，查看 [增量策略、重跑与扫描成本](incremental-strategy-costs.md)。重复更新可能在行数不变的情况下增加事务文件和下游扫描量。
+
 更多表类型说明见 [MaxCompute Delta Table 文档](https://help.aliyun.com/en/maxcompute/delta-tables)。
