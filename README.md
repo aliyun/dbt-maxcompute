@@ -289,6 +289,19 @@ value for the table's partition granularity.
 dbt run --select core_header --vars '{"compact_partition":"2026-01-01"}'
 ```
 
+#### Compact a whole transactional table
+
+Add `dbt.compact_table` as a model post-hook to submit `COMPACT MAJOR` after a
+successful model run. Set `max_partition_count` to pass the MaxCompute job
+setting `odps.merge.max.partition.count`. Omit it to use the service default.
+
+```sql
+{{ config(post_hook="{{ dbt.compact_table(this, max_partition_count=200) }}") }}
+```
+
+For on-demand maintenance, set `enabled=var('compact_all', false)` and run
+the model with `--vars '{"compact_all": true}'` when needed.
+
 ### MaxQA (Interactive Query Acceleration)
 
 MaxQA (MCQA V2) is MaxCompute's interactive query acceleration engine. It provides significantly faster execution for suitable workloads — queries that take 30+ seconds in offline mode can often complete in under 5 seconds with MaxQA.
