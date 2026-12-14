@@ -40,6 +40,7 @@ from dbt.adapters.maxcompute.column import (
     MaxComputeColumn,
 )
 from dbt.adapters.maxcompute.external_catalog import ExternalCatalogMetadata
+from dbt.adapters.maxcompute.network import retry_network
 from dbt.adapters.maxcompute.relation import MaxComputeRelation
 from dbt.adapters.events.logging import AdapterLogger
 from dbt.adapters.maxcompute.python_submissions import (
@@ -460,7 +461,7 @@ class MaxComputeAdapter(SQLAdapter):
                 table = self.get_odps_client().get_table(
                     relation.identifier, relation.project, relation.schema
                 )
-                table.reload()
+                retry_network(table.reload, "column metadata")
                 return table
             except NoSuchObject:
                 logger.info(f"Table {relation.render()} does not exist, retrying...")
@@ -534,7 +535,7 @@ class MaxComputeAdapter(SQLAdapter):
             )
         odpsTable = client.get_table(identifier, database, schema)
         try:
-            odpsTable.reload()
+            retry_network(odpsTable.reload, "relation metadata")
         except NoSuchObject:
             return None
         return MaxComputeRelation.from_odps_table(odpsTable)
@@ -787,7 +788,7 @@ class MaxComputeAdapter(SQLAdapter):
             for table in results:
                 for i in range(3):
                     try:
-                        table.reload()
+                        retry_network(table.reload, "relation cache")
                         relations.append(MaxComputeRelation.from_odps_table(table))
                         break
                     except NoSuchObject:

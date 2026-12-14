@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add opt-in `idempotent_submission` for offline SQL. Recover from lost
+  submission responses using the same Job Guid, resume waits on the original
+  instance, and retry transient project and table metadata reads.
+
 ## [1.12.2b3] — 2026-12-04 (preview)
 
 ### Fixed

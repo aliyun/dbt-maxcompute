@@ -14,22 +14,7 @@ def _make_cursor(maxqa_config=None):
     mock_instance.id = "test_instance_id"
     mock_odps.execute_sql_interactive.return_value = mock_instance
 
-    mock_conn = MagicMock(spec=ConnectionWrapper)
-    mock_conn.odps = mock_odps
-    mock_conn._odps = mock_odps
-    mock_conn._maxqa_config = maxqa_config
-    mock_conn._hints = {}
-    mock_conn._session_name = "public"
-
-    cursor = CursorWrapper.__new__(CursorWrapper)
-    cursor._connection = mock_conn
-    cursor._maxqa_config = maxqa_config
-    cursor._sqa_type = None
-    cursor._fallback_policy = []
-    cursor._hints = {}
-    cursor._quota_name = None
-    cursor._reset_state()
-
+    cursor = ConnectionWrapper(odps=mock_odps, hints={}, maxqa_config=maxqa_config).cursor()
     return cursor, mock_odps
 
 

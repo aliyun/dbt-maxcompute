@@ -111,6 +111,7 @@ MaxCompute profiles accept the following fields.
 | `access_key_secret` | Access Key Secret used for authentication.                                                                  | **Required if using access key auth** |
 | `timezone`          | The Timezone used for MaxCompute.                                                                           | `"GMT"`                               |
 | `tunnel_endpoint`   | The tunnel endpoint URL used to fetch result from MaxCompute.                                               | **Auto detected by endpoint**         |
+| `idempotent_submission` | Retry interrupted offline SQL submissions with the same MaxCompute Job Guid. Enable only after verifying server-side deduplication for this target. | `false` |
 | `execution_mode`    | SQL execution engine. `"offline"` uses the standard batch engine; `"maxqa"` routes queries through MaxQA (MCQA V2) for interactive acceleration. | `"offline"` |
 | `quota_name`        | Interactive quota group name for MaxQA. When omitted, the server returns a default connection (if available). | -                                     |
 | `maxqa_fallback`    | Enable server-side fallback to offline when MaxQA cannot handle a query (e.g. DDL).                         | `true`                                |
@@ -125,6 +126,28 @@ MaxCompute profiles accept the following fields.
 | Other auth options  | Alternative authentication methods such as STS. See [Authentication Configuration](docs/authentication.md). | **Varies by auth type**               |
 
 > **Note**: Fields marked with "Required" must be explicitly specified in your configuration.
+
+### Recovering from interrupted offline SQL requests
+
+Set `idempotent_submission: true` in the target in `profiles.yml` only if its
+MaxCompute service deduplicates jobs by Guid. Verify with a read-only query
+submitted twice with the same fresh `unique_identifier_id` using PyODPS
+`run_sql`. Both submissions must return the same instance ID.
+
+The adapter assigns one Guid per offline SQL submission. If the response is
+lost or the service reports pending deduplication (`ODPS-0424140`), it can
+retry with that Guid up to twice with jittered backoff within 60 seconds.
+Once an instance ID is available, the adapter retries waiting or opening a
+reader on that instance. It never rewinds a partially consumed result.
+Project and table metadata reloads allow one additional retry after SDK
+retries, independently of this setting.
+
+`SET dbt.retry=false;` disables adapter SQL retries for that statement.
+MaxQA, Python models and direct SDK writes outside the SQL cursor keep their
+existing behavior. A confirmed failed job eligible for a business retry,
+another statement or a new dbt run gets a new Guid. A multi-step model can
+therefore still partially complete. If retries run out, check job history and
+target partitions before rerunning it.
 
 ### Run your dbt models
 
