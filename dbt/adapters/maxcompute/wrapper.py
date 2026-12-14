@@ -4,6 +4,7 @@ import re
 import time
 from dataclasses import dataclass, replace
 from typing import Optional
+from uuid import uuid4
 
 from dbt.adapters.events.logging import AdapterLogger
 from odps.dbapi import Cursor, Connection
@@ -11,6 +12,7 @@ from odps.errors import ODPSError
 from odps.models import Instance
 from odps.utils import split_sql_by_semicolon
 
+from dbt.adapters.maxcompute.network import retry_network
 from dbt.adapters.maxcompute.setting_parser import SettingParser
 
 
@@ -22,9 +24,12 @@ class MaxQAConfig:
 
 
 class ConnectionWrapper(Connection):
-    def __init__(self, odps=None, hints=None, maxqa_config=None, **kwargs):
+    def __init__(
+        self, odps=None, hints=None, maxqa_config=None, idempotent_submission=True, **kwargs
+    ):
         super().__init__(odps=odps, hints=hints, **kwargs)
         self._maxqa_config = maxqa_config
+        self.idempotent_submission = idempotent_submission
 
     def cursor(self, *args, **kwargs):
         return CursorWrapper(
@@ -32,6 +37,7 @@ class ConnectionWrapper(Connection):
             *args,
             hints=copy.deepcopy(self._hints),
             maxqa_config=self._maxqa_config,
+            idempotent_submission=self.idempotent_submission,
             **kwargs,
         )
 
@@ -56,22 +62,29 @@ def _is_commit_conflict(error: ODPSError) -> bool:
 
 
 class CursorWrapper(Cursor):
-    def __init__(self, connection, *args, maxqa_config=None, **kwargs):
+    def __init__(self, connection, *args, maxqa_config=None, idempotent_submission=True, **kwargs):
         super().__init__(connection, *args, **kwargs)
         self._maxqa_config = maxqa_config
+        self._idempotent_submission = idempotent_submission
+        self._keyed_execution = False
 
     def execute(self, operation, parameters=None, **kwargs):
         result = SettingParser.parse(operation)
         effective_maxqa = self._resolve_maxqa(result.settings)
-        retry = result.settings.pop("dbt.retry", "true") != "false"
+        retry = result.settings.pop("dbt.retry", "true").lower() != "false"
         max_submissions = 10 if retry else 1
         if effective_maxqa and not retry:
             effective_maxqa = replace(effective_maxqa, fallback=False)
+        self._keyed_execution = (
+            not effective_maxqa and retry and self._idempotent_submission is True
+        )
         merge_retries = 0
         for submission in range(1, max_submissions + 1):
             try:
                 if effective_maxqa:
                     self._execute_maxqa(result, effective_maxqa)
+                elif self._keyed_execution:
+                    self._execute_keyed(result)
                 else:
                     super().execute(result.remaining_query, hints=result.settings)
                     self._instance.wait_for_success()
@@ -106,30 +119,47 @@ class CursorWrapper(Cursor):
                         )
                         time.sleep(delay)
                         continue
-                if (
-                    e.code == "ODPS-0130201"
-                    or e.code == "ODPS-0130211"
-                    or e.code == "ODPS-0110061"
-                    or e.code == "ODPS-0130131"
-                    or e.code == "ODPS-0420111"
-                ):
-                    if submission == max_submissions:
-                        raise
-                    logger.warning(f"Retry because of {e}, retry times {submission}")
-                    time.sleep(15)
-                    continue
-                else:
-                    if e.instance_id:
-                        # LogView URLs contain temporary access tokens. Keep
-                        # the stable instance identifier in logs without
-                        # serializing the signed URL.
-                        logger.error(
-                            f"MaxCompute instance failed: {e.instance_id}; "
-                            "signed LogView URL omitted"
-                        )
-                    raise e
+                # A failed SQL job is not a lost acknowledgement. Only the
+                # confirmed single-MERGE conflict above may start a new job.
+                if e.instance_id:
+                    logger.error(
+                        f"MaxCompute instance failed: {e.instance_id}; "
+                        "signed LogView URL omitted"
+                    )
+                raise
+
+    def _execute_keyed(self, result):
+        # DBAPI Cursor.execute drops unique_identifier_id. Preserve its state
+        # reset and hint precedence when using the public run_sql API directly.
+        self._reset_state()
+        hints = dict(self._hints or {})
+        hints.update(result.settings)
+        guid = uuid4().hex
+
+        def submit():
+            return self.connection.odps.run_sql(
+                result.remaining_query,
+                hints=hints.copy(),
+                quota_name=self._quota_name,
+                unique_identifier_id=guid,
+            )
+
+        self._instance = retry_network(submit, "submit", submission_guid=guid)
+        retry_network(self._instance.wait_for_success, "wait", instance_id=self._instance.id)
+
+    def _check_download_session(self):
+        # Only opening a reader can be restarted. Never rewind a partially read result.
+        if self._keyed_execution and self._instance is not None and self._download_session is None:
+            return retry_network(
+                super()._check_download_session, "open reader", instance_id=self._instance.id
+            )
+        return super()._check_download_session()
 
     def _confirmed_failed_instance(self, error: ODPSError) -> bool:
+        if self._keyed_execution and (
+            self._instance is None or self._instance.id != error.instance_id
+        ):
+            return False
         if not error.instance_id:
             return False
         try:

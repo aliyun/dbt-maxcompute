@@ -84,6 +84,9 @@ class MaxComputeCredentials(Credentials):
     tunnel_endpoint: Optional[str] = None
     timezone: Optional[str] = None
 
+    # Disable on services that do not deduplicate by Job Guid.
+    idempotent_submission: bool = True
+
     # MaxQA (MCQA V2)
     execution_mode: str = "offline"
     quota_name: Optional[str] = None

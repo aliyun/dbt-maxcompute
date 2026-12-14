@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.2] — 2026-12-14
+
+### Changed
+
+- Require PyODPS 0.13.0 or newer for credential provider refresh locking.
+- Enable `idempotent_submission` by default for offline SQL. Recover from lost
+  submission responses using the same Job Guid, resume waits on the original
+  instance, and retry transient project and table metadata reads.
+- Stop resubmitting failed SQL based on generic ODPS error codes. Retain
+  backoff for confirmed single-statement offline MERGE commit conflicts.
+
+### Added since 1.12.1
+
+- Support conditional updates in incremental merges with `merge_update_condition`.
+- Add explicit `dbt.compact_partition` and `dbt.compact_table` post-hooks.
+- Include the preview support for DLF Paimon EP v2, comment updates via
+  CatalogAPI and additional semantic package import formats.
+
 ## [1.12.2b3] — 2026-12-04 (preview)
 
 ### Fixed

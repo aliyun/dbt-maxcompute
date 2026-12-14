@@ -4,8 +4,7 @@ import pytest
 from odps.errors import ODPSError, WaitTimeoutError, parse_instance_error
 from odps.models import Instance
 
-from dbt.adapters.maxcompute import wrapper
-
+from dbt.adapters.maxcompute import network, wrapper
 
 MERGE_SQL = """-- model query comment
 SET odps.sql.type.system.odps2=true;
@@ -25,7 +24,7 @@ def conflict_error(message=WRAPPED_ABORT, instance_id="aborted"):
 def execution(monkeypatch):
     odps = Mock()
     cursor = wrapper.ConnectionWrapper(
-        odps=odps, hints={"odps.sql.submit.mode": "script"}
+        odps=odps, hints={"odps.sql.submit.mode": "script"}, idempotent_submission=False
     ).cursor()
     sleep = Mock()
     jitter = Mock(side_effect=lambda lower, upper: upper)
@@ -55,11 +54,10 @@ def test_retries_only_the_same_merge_after_confirmed_conflict(execution, message
     sleep.assert_called_once_with(30)
 
 
-def test_backoff_caps_the_delay_and_shares_the_submission_limit(execution):
+def test_backoff_caps_the_delay_and_submission_count(execution):
     cursor, odps, sleep, jitter = execution
-    generic_error = ODPSError("ODPS-0110061: unrelated failure", code="ODPS-0110061")
-    conflicts = [conflict_error(instance_id=f"aborted-{i}") for i in range(9)]
-    odps.execute_sql.side_effect = [generic_error, *conflicts]
+    conflicts = [conflict_error(instance_id=f"aborted-{i}") for i in range(10)]
+    odps.execute_sql.side_effect = conflicts
 
     with pytest.raises(ODPSError) as caught:
         cursor.execute(MERGE_SQL)
@@ -67,9 +65,9 @@ def test_backoff_caps_the_delay_and_shares_the_submission_limit(execution):
     assert caught.value is conflicts[-1]
     assert odps.execute_sql.call_count == 10
     assert (
-        jitter.call_args_list == [call(15, 30), call(30, 60), call(60, 120)] + [call(120, 240)] * 5
+        jitter.call_args_list == [call(15, 30), call(30, 60), call(60, 120)] + [call(120, 240)] * 6
     )
-    assert sleep.call_args_list == [call(delay) for delay in [15, 30, 60, 120, *([240] * 5)]]
+    assert sleep.call_args_list == [call(delay) for delay in [30, 60, 120, *([240] * 6)]]
 
 
 def test_epv2_write_opt_out_prevents_resubmission_of_failed_statement(execution):
@@ -130,3 +128,32 @@ def test_does_not_replay_other_sql_or_timeouts(execution, sql, error):
     odps.get_instance.assert_not_called()
     sleep.assert_not_called()
     jitter.assert_not_called()
+
+
+def test_keyed_merge_separates_lost_ack_from_confirmed_abort(execution, monkeypatch):
+    _, odps, sleep, _ = execution
+    cursor = wrapper.ConnectionWrapper(odps=odps).cursor()
+    monkeypatch.setattr(network, "time", Mock(monotonic=Mock(return_value=0)))
+    aborted = Mock(id="aborted")
+    aborted.wait_for_success.side_effect = conflict_error()
+    odps.run_sql.side_effect = [ConnectionResetError(), aborted, Mock(id="recovered")]
+    cursor.execute(MERGE_SQL)
+    first, retry, fresh = [c.kwargs["unique_identifier_id"] for c in odps.run_sql.call_args_list]
+    assert first == retry and fresh != first
+    assert cursor.instance.id == "recovered"
+    odps.get_instance.assert_called_once_with("aborted")
+    sleep.assert_called_once_with(30)
+
+
+def test_keyed_merge_limits_confirmed_aborts(execution):
+    _, odps, sleep, _ = execution
+    cursor = wrapper.ConnectionWrapper(odps=odps).cursor()
+    jobs = [Mock(id=f"aborted-{i}") for i in range(10)]
+    for job in jobs:
+        job.wait_for_success.side_effect = conflict_error(instance_id=job.id)
+    odps.run_sql.side_effect = jobs
+    with pytest.raises(ODPSError) as caught:
+        cursor.execute(MERGE_SQL)
+    assert caught.value.instance_id == jobs[-1].id
+    assert len({c.kwargs["unique_identifier_id"] for c in odps.run_sql.call_args_list}) == 10
+    assert sleep.call_count == 9
