@@ -7,6 +7,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 
 import pytest
+from odps.errors import ODPSError
 from odps.models import Instance
 from odps.rest import RestClient
 from requests.exceptions import ConnectionError
@@ -43,7 +44,6 @@ def test_concurrent_same_guid(dbt_profile_target, append_table, monkeypatch):
         connection = ConnectionWrapper(
             odps=odps_client(dbt_profile_target),
             hints=GLOBAL_SQL_HINTS,
-            idempotent_submission=True,
         )
         cursor = connection.cursor()
         start.wait()
@@ -63,9 +63,7 @@ def test_concurrent_same_guid(dbt_profile_target, append_table, monkeypatch):
 @pytest.mark.parametrize("exhaust", [False, True])
 def test_lost_submission_response(append_table, monkeypatch, exhaust):
     client, name = append_table
-    cursor = ConnectionWrapper(
-        odps=client, hints=GLOBAL_SQL_HINTS, idempotent_submission=True
-    ).cursor()
+    cursor = ConnectionWrapper(odps=client, hints=GLOBAL_SQL_HINTS).cursor()
     sql = f"insert into table {name} select 37 as n"
     post = RestClient.post
     wait = Instance.wait_for_success
@@ -103,7 +101,7 @@ def test_lost_submission_response(append_table, monkeypatch, exhaust):
             assert waits == [cursor.instance.id] * 2
             assert cursor.instance.id == submissions[0][1]
 
-    assert len(submissions) == (3 if exhaust else 2)
+    assert len(submissions) == (5 if exhaust else 2)
     assert all(flag == "true" for flag in duplicate_flags[1:])
     assert submissions[0][0] and len(set(submissions)) == 1
     job = client.get_instance(submissions[0][1])
@@ -111,3 +109,29 @@ def test_lost_submission_response(append_table, monkeypatch, exhaust):
     assert job.get_unique_identifier_id() == submissions[0][0]
     with client.execute_sql(f"select n from {name}").open_reader() as rows:
         assert [row[0] for row in rows] == [37]
+
+
+@pytest.mark.parametrize("failure", ["syntax", "missing_table", "duplicate_table"])
+def test_sql_error_submits_once(append_table, monkeypatch, failure):
+    client, name = append_table
+    cursor = ConnectionWrapper(odps=client, hints=GLOBAL_SQL_HINTS).cursor()
+    sql = {
+        "syntax": "select 1 from",
+        "missing_table": f"select * from {name}_missing",
+        "duplicate_table": f"create table {name} (n bigint) lifecycle 1",
+    }[failure]
+    attempts = []
+    post = RestClient.post
+
+    def observe(rest, url, data=None, **kwargs):
+        if url.endswith("/instances"):
+            attempts.append(ElementTree.fromstring(data).findtext(".//Guid"))
+        return post(rest, url, data, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(RestClient, "post", observe)
+        with pytest.raises(ODPSError) as error:
+            cursor.execute(sql)
+    assert len(attempts) == 1 and attempts[0]
+    assert error.value.code
+    print(f"{failure} code={error.value.code} submit_count={len(attempts)}")

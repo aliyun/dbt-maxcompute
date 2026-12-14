@@ -12,9 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Add opt-in `idempotent_submission` for offline SQL. Recover from lost
+- Enable `idempotent_submission` by default for offline SQL. Recover from lost
   submission responses using the same Job Guid, resume waits on the original
   instance, and retry transient project and table metadata reads.
+- Stop resubmitting failed SQL based on generic ODPS error codes. Retain
+  backoff for confirmed single-statement offline MERGE commit conflicts.
 
 ## [1.12.2b3] — 2026-12-04 (preview)
 

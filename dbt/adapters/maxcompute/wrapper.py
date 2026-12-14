@@ -25,7 +25,7 @@ class MaxQAConfig:
 
 class ConnectionWrapper(Connection):
     def __init__(
-        self, odps=None, hints=None, maxqa_config=None, idempotent_submission=False, **kwargs
+        self, odps=None, hints=None, maxqa_config=None, idempotent_submission=True, **kwargs
     ):
         super().__init__(odps=odps, hints=hints, **kwargs)
         self._maxqa_config = maxqa_config
@@ -62,9 +62,7 @@ def _is_commit_conflict(error: ODPSError) -> bool:
 
 
 class CursorWrapper(Cursor):
-    def __init__(
-        self, connection, *args, maxqa_config=None, idempotent_submission=False, **kwargs
-    ):
+    def __init__(self, connection, *args, maxqa_config=None, idempotent_submission=True, **kwargs):
         super().__init__(connection, *args, **kwargs)
         self._maxqa_config = maxqa_config
         self._idempotent_submission = idempotent_submission
@@ -121,30 +119,14 @@ class CursorWrapper(Cursor):
                         )
                         time.sleep(delay)
                         continue
-                if (
-                    e.code == "ODPS-0130201"
-                    or e.code == "ODPS-0130211"
-                    or e.code == "ODPS-0110061"
-                    or e.code == "ODPS-0130131"
-                    or e.code == "ODPS-0420111"
-                ):
-                    if submission == max_submissions or (
-                        self._keyed_execution and not self._confirmed_failed_instance(e)
-                    ):
-                        raise
-                    logger.warning(f"Retry because of {e}, retry times {submission}")
-                    time.sleep(15)
-                    continue
-                else:
-                    if e.instance_id:
-                        # LogView URLs contain temporary access tokens. Keep
-                        # the stable instance identifier in logs without
-                        # serializing the signed URL.
-                        logger.error(
-                            f"MaxCompute instance failed: {e.instance_id}; "
-                            "signed LogView URL omitted"
-                        )
-                    raise e
+                # A failed SQL job is not a lost acknowledgement. Only the
+                # confirmed single-MERGE conflict above may start a new job.
+                if e.instance_id:
+                    logger.error(
+                        f"MaxCompute instance failed: {e.instance_id}; "
+                        "signed LogView URL omitted"
+                    )
+                raise
 
     def _execute_keyed(self, result):
         # DBAPI Cursor.execute drops unique_identifier_id. Preserve its state

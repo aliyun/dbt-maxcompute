@@ -1,9 +1,7 @@
 import unittest
-from dataclasses import dataclass
-from typing import Optional
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import MagicMock
 
-from dbt.adapters.maxcompute.wrapper import MaxQAConfig, CursorWrapper, ConnectionWrapper
+from dbt.adapters.maxcompute.wrapper import MaxQAConfig, ConnectionWrapper
 from dbt.adapters.maxcompute.setting_parser import ParseResult
 
 
@@ -161,21 +159,9 @@ class TestExecuteRouting(unittest.TestCase):
 
     def test_offline_mode_does_not_call_interactive(self):
         cursor, mock_odps = _make_cursor(maxqa_config=None)
-        mock_instance = MagicMock()
-        mock_instance.id = "test_id"
-
-        with patch.object(CursorWrapper, "_execute_maxqa") as mock_maxqa:
-            with patch("odps.dbapi.Cursor.execute") as mock_super_execute:
-                cursor._instance = mock_instance
-
-                # Patch super().execute to set _instance
-                def side_effect(*a, **kw):
-                    cursor._instance = mock_instance
-
-                mock_super_execute.side_effect = side_effect
-
-                cursor.execute("SELECT 1")
-                mock_maxqa.assert_not_called()
+        cursor.execute("SELECT 1")
+        mock_odps.run_sql.assert_called_once()
+        mock_odps.execute_sql_interactive.assert_not_called()
 
     def test_maxqa_mode_calls_interactive(self):
         config = MaxQAConfig(quota_name="q1", fallback=True)
@@ -202,19 +188,10 @@ class TestExecuteRouting(unittest.TestCase):
     def test_model_override_offline_on_maxqa_connection(self):
         config = MaxQAConfig(quota_name="q1", fallback=True)
         cursor, mock_odps = _make_cursor(maxqa_config=config)
-        mock_instance = MagicMock()
-        mock_instance.id = "test_id"
-
-        with patch("odps.dbapi.Cursor.execute") as mock_super_execute:
-
-            def side_effect(*a, **kw):
-                cursor._instance = mock_instance
-
-            mock_super_execute.side_effect = side_effect
-
-            cursor.execute("SET dbt.execution_mode=offline;\nSELECT 1")
-            mock_odps.execute_sql_interactive.assert_not_called()
-            mock_super_execute.assert_called_once()
+        cursor.execute("SET dbt.execution_mode=offline;\nSELECT 1")
+        mock_odps.execute_sql_interactive.assert_not_called()
+        mock_odps.run_sql.assert_called_once()
+        self.assertTrue(mock_odps.run_sql.call_args.kwargs["unique_identifier_id"])
 
 
 class TestConnectionWrapper(unittest.TestCase):

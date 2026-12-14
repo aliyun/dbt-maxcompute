@@ -11,6 +11,9 @@ from requests import exceptions as http
 
 logger = AdapterLogger("MaxCompute")
 T = TypeVar("T")
+_SUBMIT_DELAYS = (1, 2, 4, 8)
+_READ_DELAYS = (0.25,)
+_SUBMIT_WINDOW_SECONDS = 60
 
 
 def _pending_submission(exc: ODPSError) -> bool:
@@ -32,7 +35,7 @@ def retry_network(
     instance_id: str = "",
 ) -> T:
     # PyODPS already retries GET. Allow only one extra read after SDK exhaustion.
-    retries = 2 if submission_guid else 1
+    delays = _SUBMIT_DELAYS if submission_guid else _READ_DELAYS
     context = f"phase={phase}"
     if submission_guid:
         context += f" guid={submission_guid}"
@@ -40,7 +43,7 @@ def retry_network(
         context += f" instance={instance_id}"
     # Limit when a new POST can start. Never cancel an in-flight request or
     # put a deadline on the lifetime of an already accepted SQL job.
-    deadline = time.monotonic() + 60 if submission_guid else None
+    deadline = time.monotonic() + _SUBMIT_WINDOW_SECONDS if submission_guid else None
     attempt = 0
     while True:
         try:
@@ -64,15 +67,18 @@ def retry_network(
                 seconds = headers.get("Retry-After", "")
                 if seconds.isdecimal():
                     retry_after = int(seconds)
-            delay = retry_after + random.uniform(0.25, 0.5) * 2**attempt
-            if attempt == retries or (
-                deadline is not None and time.monotonic() + delay >= deadline
-            ):
+            if attempt == len(delays):
                 logger.warning(f"MaxCompute network retries exhausted: {context}")
+                raise
+            delay = max(retry_after, delays[attempt]) + random.uniform(0, 0.25)
+            if deadline is not None and time.monotonic() + delay >= deadline:
+                logger.warning(f"MaxCompute submission retry window exhausted: {context}")
                 raise
             logger.warning(
                 f"MaxCompute {context} {type(exc).__name__}, "
-                f"retry {attempt + 1}/{retries} in {delay:.2f}s"
+                f"retry {attempt + 1}/{len(delays)} in {delay:.2f}s"
             )
             time.sleep(delay)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
             attempt += 1

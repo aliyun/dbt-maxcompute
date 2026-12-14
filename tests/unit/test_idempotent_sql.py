@@ -10,6 +10,7 @@ from urllib3.exceptions import ProtocolError
 
 from dbt.adapters.maxcompute import network, wrapper
 from dbt.adapters.maxcompute.connections import MaxComputeConnectionManager
+from dbt.adapters.maxcompute.credentials import MaxComputeCredentials
 from dbt.adapters.maxcompute.impl import MaxComputeAdapter
 
 SQL = "insert into t select 1"
@@ -30,9 +31,7 @@ def client(monkeypatch):
 
 @pytest.fixture
 def cursor(client):
-    conn = wrapper.ConnectionWrapper(
-        odps=client, hints={"k": "default", "keep": "yes"}, idempotent_submission=True
-    )
+    conn = wrapper.ConnectionWrapper(odps=client, hints={"k": "default", "keep": "yes"})
     return conn.cursor(quota_name="offline_quota")
 
 
@@ -87,8 +86,8 @@ def test_exhaustion_preserves_failure(client, cursor, phase):
     with pytest.raises(http.ReadTimeout) as caught:
         cursor.execute(SQL)
     assert caught.value is error
-    assert method.call_count == (3 if phase == "submit" else 2)
-    assert client.run_sql.call_count == (3 if phase == "submit" else 1)
+    assert method.call_count == (5 if phase == "submit" else 2)
+    assert client.run_sql.call_count == (5 if phase == "submit" else 1)
     assert len(set(keys(client))) == 1
 
 
@@ -111,19 +110,59 @@ def test_no_retry_on_permanent_or_unconfirmed_errors(client, cursor, error):
     client.run_sql.assert_called_once()
 
 
-def test_confirmed_failed_job_gets_a_new_key(client, cursor):
-    failed = Mock(id="failed")
-    failed.wait_for_success.side_effect = ODPSError(
-        "DDL failure", code="ODPS-0110061", instance_id=failed.id
-    )
-    client.run_sql.side_effect = [failed, Mock(id="ok")]
+@pytest.mark.parametrize(
+    "code",
+    [
+        "ODPS-0130201",
+        "ODPS-0130211",
+        "ODPS-0110061",
+        "ODPS-0130131",
+        "ODPS-0420111",
+        "ODPS-0130071",
+        "ODPS-0130161",
+        "ODPS-0130013",
+    ],
+)
+@pytest.mark.parametrize("route", ["default", "unkeyed", "maxqa"])
+def test_sql_failure_never_replayed_even_when_terminal(client, cursor, code, route):
+    job = Mock(id="failed")
+    error = ODPSError("SQL failed", code=code, instance_id=job.id)
+    job.wait_for_success.side_effect = error
     client.get_instance.return_value.get_task_statuses.return_value = {
         "sql": Mock(status=Instance.Task.TaskStatus.FAILED)
     }
-    cursor.execute(SQL)
-    client.get_instance.assert_called_once_with(failed.id)
-    assert cursor.instance.id == "ok"
-    assert len(set(keys(client))) == 2
+    sql = SQL
+    if route == "default":
+        submit = client.run_sql
+        submit.return_value = job
+    elif route == "unkeyed":
+        cursor = wrapper.ConnectionWrapper(odps=client, idempotent_submission=False).cursor()
+        submit = client.execute_sql
+        submit.side_effect = error
+    else:
+        sql = "SET dbt.execution_mode=maxqa; " + SQL
+        submit = client.execute_sql_interactive
+        submit.side_effect = error
+    with pytest.raises(ODPSError) as caught:
+        cursor.execute(sql)
+    assert caught.value is error
+    submit.assert_called_once()
+    client.get_instance.assert_not_called()
+    wrapper.time.sleep.assert_not_called()
+    network.time.sleep.assert_not_called()
+
+
+def test_profile_default_and_explicit_opt_out(client):
+    target = dict(database="p", schema="s", endpoint="https://example.invalid")
+    assert MaxComputeCredentials.from_dict(target).idempotent_submission is True
+    disabled = MaxComputeCredentials.from_dict(dict(target, idempotent_submission=False))
+    assert disabled.idempotent_submission is False
+    cursor = wrapper.ConnectionWrapper(odps=client, idempotent_submission=False).cursor()
+    client.execute_sql.side_effect = reset()
+    with pytest.raises(http.ConnectionError):
+        cursor.execute(SQL)
+    client.execute_sql.assert_called_once()
+    client.run_sql.assert_not_called()
 
 
 def test_opt_out_and_interactive_do_not_replay(client, cursor):
@@ -232,3 +271,34 @@ def test_conflict_retries_are_narrow(client, cursor, phase):
     assert caught.value is error
     client.run_sql.assert_called_once()
     network.time.sleep.assert_not_called()
+
+
+def test_submit_schedule_and_stable_guid(client, cursor, monkeypatch):
+    monkeypatch.setattr(network, "random", Mock(uniform=Mock(return_value=0.125)))
+    client.run_sql.side_effect = [reset(), reset(), reset(), reset(), Mock(id="original")]
+    cursor.execute(SQL)
+    assert [call.args[0] for call in network.time.sleep.call_args_list] == [
+        1.125,
+        2.125,
+        4.125,
+        8.125,
+    ]
+    assert len(keys(client)) == 5 and len(set(keys(client))) == 1
+
+
+def test_retry_after_is_a_minimum_not_an_extra_delay(client, cursor, monkeypatch):
+    monkeypatch.setattr(network, "random", Mock(uniform=Mock(return_value=0)))
+    pending = ODPSError("pending", code="ODPS-0424140")
+    pending.response_headers = {"Retry-After": "3"}
+    client.run_sql.side_effect = [pending] * 4 + [Mock(id="original")]
+    cursor.execute(SQL)
+    assert [call.args[0] for call in network.time.sleep.call_args_list] == [3, 3, 4, 8]
+
+
+def test_process_resume_after_deadline_cannot_replay(client, cursor):
+    network.time.monotonic.side_effect = [0, 0, 61]
+    client.run_sql.side_effect = reset()
+    with pytest.raises(http.ConnectionError):
+        cursor.execute(SQL)
+    client.run_sql.assert_called_once()
+    network.time.sleep.assert_called_once()

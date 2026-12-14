@@ -14,7 +14,7 @@ def test_preview_python_runtime_default_and_explicit_legacy_overrides(runtime):
     if runtime:
         sql = f"set odps.sql.python.version={runtime}; {sql}"
     connection.cursor().execute(sql)
-    assert client.execute_sql.call_args.kwargs["hints"]["odps.sql.python.version"] == (
+    assert client.run_sql.call_args.kwargs["hints"]["odps.sql.python.version"] == (
         runtime or "cp311"
     )
     assert GLOBAL_SQL_HINTS["odps.sql.python.version"] == "cp311"
