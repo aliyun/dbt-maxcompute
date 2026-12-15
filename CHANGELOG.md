@@ -12,7 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.13.2] — 2026-12-14
+## [1.12.2] — 2026-12-15
+
+This is the stable release following 1.12.2b6. The same adapter code was
+initially published as 1.13.2 in error. Use 1.12.2 for the 1.12 release line.
+If you installed 1.13.2, run `python -m pip install "dbt-maxcompute==1.12.2"`
+to switch versions.
 
 ### Changed
 
