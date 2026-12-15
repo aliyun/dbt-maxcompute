@@ -57,9 +57,10 @@ gh release view '<tag>' --repo aliyun/dbt-maxcompute
 **No tag that exists today can be published through this path, by design.** Checked on
 2026-12-15 against all 49 tags in this repository: none of them contains
 `scripts/publish_gate.py`, so the first step stops with `that predates the publish gate`
-whichever tag you type. Checked on 2026-12-15: every tag that has a GitHub Release and files
-on PyPI (`v1.11.3` .. `v1.12.2`, including the `v1.12.2b*` previews) predates this file, and
-the newest tag `v1.13.2` was cut without being published to PyPI at all. Do not read that as a bug to work
+whichever tag you type. Checked on 2026-12-15 against all 49 tags: none contains the gate.
+The 14 versions that have both PyPI files and a GitHub Release with assets (`v1.11.3b2` ..
+`v1.12.2`, previews included) all predate this file, and the newest tag `v1.13.2` was cut
+without being published to PyPI at all. Do not read that as a bug to work
 around - re-publishing a pre-gate tag would mean shipping a version no run can prove was
 tested against a live MaxCompute project. The first tag this path can actually publish is one
 cut from a commit that carries the gate, i.e. one that includes this file; `<tag>` above and
