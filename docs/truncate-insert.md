@@ -46,6 +46,10 @@ During normal runs, SQL models and MaxFrame Python models use the same final
 overwrite. Python models must also return the complete snapshot and must not
 filter on `dbt.is_incremental`.
 
+Each run stages and writes the complete result. Check source scan size and
+staging and overwrite costs before scheduling frequent refreshes. See
+[strategy costs and alternatives](incremental-strategy-costs.md#truncate_insert).
+
 ## Rebuild the target after schema changes
 
 Use full-refresh when the target must be recreated, for example when a column

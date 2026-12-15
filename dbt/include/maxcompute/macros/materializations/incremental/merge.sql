@@ -4,6 +4,7 @@
     {%- set dest_cols_csv = get_quoted_csv(dest_columns | map(attribute="name")) -%}
     {%- set merge_update_columns = config.get('merge_update_columns') -%}
     {%- set merge_exclude_columns = config.get('merge_exclude_columns') -%}
+    {%- set merge_update_condition = config.get('merge_update_condition') -%}
     {#- For non-auto partitioned targets, default-exclude partition fields from UPDATE: -#}
     {#- updating a partition column moves the row across partitions, which is rarely intended -#}
     {#- and forces extra dynamic-partition work. Users who actually want this can still set    -#}
@@ -37,7 +38,9 @@
             using {{ source }} as DBT_INTERNAL_SOURCE
             on {{"(" ~ predicates | join(") and (") ~ ")"}}
 
-        when matched then update set
+        when matched{% if merge_update_condition is not none %} and (
+            {{ merge_update_condition | trim }}
+        ){% endif %} then update set
             {% for column_name in update_columns -%}
                 DBT_INTERNAL_DEST.{{ column_name }} = DBT_INTERNAL_SOURCE.{{ column_name }}
                 {%- if not loop.last %}, {%- endif %}

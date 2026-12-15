@@ -84,6 +84,9 @@ class MaxComputeCredentials(Credentials):
     tunnel_endpoint: Optional[str] = None
     timezone: Optional[str] = None
 
+    # Disable on services that do not deduplicate by Job Guid.
+    idempotent_submission: bool = True
+
     # MaxQA (MCQA V2)
     execution_mode: str = "offline"
     quota_name: Optional[str] = None
@@ -101,6 +104,7 @@ class MaxComputeCredentials(Credentials):
     # stay unreadable after the metadata retries fail the catalog instead of being
     # skipped with a warning.
     catalog_strict_metadata: bool = False
+    catalog_comments: bool = True
 
     # auth config: All configuration items supported by alibabacloud_credentials
     # It should be noted that in order to avoid ambiguity,

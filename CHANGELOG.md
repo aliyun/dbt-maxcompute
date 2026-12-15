@@ -12,6 +12,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.2] — 2026-12-15
+
+This is the stable release following 1.12.2b6. The same adapter code was
+initially published as 1.13.2 in error. Use 1.12.2 for the 1.12 release line.
+If you installed 1.13.2, run `python -m pip install "dbt-maxcompute==1.12.2"`
+to switch versions.
+
+### Changed
+
+- Require PyODPS 0.13.0 or newer for credential provider refresh locking.
+- Enable `idempotent_submission` by default for offline SQL. Recover from lost
+  submission responses using the same Job Guid, resume waits on the original
+  instance, and retry transient project and table metadata reads.
+- Stop resubmitting failed SQL based on generic ODPS error codes. Retain
+  backoff for confirmed single-statement offline MERGE commit conflicts.
+
+### Added since 1.12.1
+
+- Support conditional updates in incremental merges with `merge_update_condition`.
+- Add explicit `dbt.compact_partition` and `dbt.compact_table` post-hooks.
+- Include the preview support for DLF Paimon EP v2, comment updates via
+  CatalogAPI and additional semantic package import formats.
+
+## [1.12.2b3] — 2026-12-04 (preview)
+
+### Fixed
+
+- Inline column comments when creating or fully refreshing native incremental SQL
+  models with enforced contracts and column documentation enabled.
+- Allow targets with no CatalogAPI connectivity to set `catalog_comments: false`
+  in `profiles.yml` and use SQL for comment updates without waiting for CatalogAPI.
+
 ## [1.12.2b2] — 2026-11-25 (preview)
 
 ### Changed

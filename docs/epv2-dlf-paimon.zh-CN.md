@@ -1,11 +1,11 @@
 # 在 DLF Paimon 外部项目中试用 dbt
 
-dbt-maxcompute `1.12.2b2` 支持从 MaxCompute 的 DLF Paimon 外部项目（EP v2）读取 `source()`，并试用 SQL `table` 和 `incremental` 模型。写入目标取决于模型所在的项目和 Schema。请先创建并配置外部项目，并为运行账号授予所需的数据权限。[Paimon_DLF 外部项目](https://help.aliyun.com/zh/maxcompute/paimon-dlf-external-project)
+dbt-maxcompute `1.12.2b3` 支持从 MaxCompute 的 DLF Paimon 外部项目（EP v2）读取 `source()`，并试用 SQL `table` 和 `incremental` 模型。写入目标取决于模型所在的项目和 Schema。请先创建并配置外部项目，并为运行账号授予所需的数据权限。[Paimon_DLF 外部项目](https://help.aliyun.com/zh/maxcompute/paimon-dlf-external-project)
 
 ## 安装试用版
 
 ```bash
-python -m pip install 'dbt-maxcompute==1.12.2b2'
+python -m pip install 'dbt-maxcompute==1.12.2b3'
 ```
 
 ## 物化方式
@@ -24,6 +24,8 @@ python -m pip install 'dbt-maxcompute==1.12.2b2'
 adapter 先检查分区，再提交 `INSERT OVERWRITE`。两个任务可能同时查到分区不存在，后提交的任务可能覆写先提交的数据。以 `dt, region` 为分区键时，`dt=2026-11-23, region=cn` 和 `dt=2026-11-23, region=us` 可以并行。两个任务写同一个 `dt, region` 组合时，必须由调度保证互斥。
 
 新表由单个任务完成建表和首次写入，再交给其他任务使用。首次写入失败时，已创建的表可能保留为空表。遇到超时或连接中断，先确认作业结果和目标分区状态，再决定是否重跑。
+
+每轮提供一个完整的新分区。adapter 会筛选输出行，但源端能否只扫描这个分区取决于 SQL 和实际执行计划。重跑前先核对原作业是否已写入。源读取和目标写入的计费口径见 [MaxCompute 计算费用](https://www.alibabacloud.com/help/zh/maxcompute/computing-pricing-pay-as-you-go)。 使用原生 MaxCompute 目标表时，参考[增量策略成本指南](incremental-strategy-costs.md)。
 
 ## 新增静态分区
 
