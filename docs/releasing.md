@@ -4,7 +4,7 @@ Two workflows are involved, and they do different jobs:
 
 | Workflow | Trigger | What it does | What it does **not** do |
 | --- | --- | --- | --- |
-| `.github/workflows/release.yml` (*Release checks on tag*) | push of a tag matching `v*` | unit tests; the Core / Python-model / UDF functional set when `DBT_PROFILE_YAML` is configured; a package build uploaded as a workflow artifact | publish to PyPI, create a GitHub Release - and since 2026-04-02 through 2026-12-15 it has not completed a single run successfully (19 recorded runs, 0 successes), so nothing published to date came from it |
+| `.github/workflows/release.yml` (*Release checks on tag*) | push of a tag matching `v*` | unit tests; the Core / Python-model / UDF functional set when `DBT_PROFILE_YAML` is configured; a package build uploaded as a workflow artifact | publish to PyPI, create a GitHub Release - and it has not completed one run successfully (0 successes across the 19 runs the list endpoint still returns, 2026-04-02 .. 2026-12-15; runs from 2026-03-03 have aged out of that listing but were recorded as non-successes when they were still readable), so nothing published to date came from it |
 | `.github/workflows/publish.yml` (*Publish release (manual)*) | *Run workflow* with a tag typed in | preflight peels the tag to one commit, the same tests with the functional set **required**, a build with `twine check`, publish to PyPI through the `pypi` environment, create the GitHub Release with the built files - and every job works on that one commit, not on a tag name that could move | run on a tag push |
 
 ## Prerequisites for the publish path
