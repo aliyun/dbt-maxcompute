@@ -4,7 +4,7 @@ Two workflows are involved, and they do different jobs:
 
 | Workflow | Trigger | What it does | What it does **not** do |
 | --- | --- | --- | --- |
-| `.github/workflows/release.yml` (*Release checks on tag*) | push of a tag matching `v*` | unit tests; the Core / Python-model / UDF functional set when `DBT_PROFILE_YAML` is configured; a package build uploaded as a workflow artifact | publish to PyPI, create a GitHub Release |
+| `.github/workflows/release.yml` (*Release checks on tag*) | push of a tag matching `v*` | unit tests; the Core / Python-model / UDF functional set when `DBT_PROFILE_YAML` is configured; a package build uploaded as a workflow artifact | publish to PyPI, create a GitHub Release - and since 2026-04-02 through 2026-12-15 it has not completed a single run successfully (19 recorded runs, 0 successes), so nothing published to date came from it |
 | `.github/workflows/publish.yml` (*Publish release (manual)*) | *Run workflow* with a tag typed in | preflight peels the tag to one commit, the same tests with the functional set **required**, a build with `twine check`, publish to PyPI through the `pypi` environment, create the GitHub Release with the built files - and every job works on that one commit, not on a tag name that could move | run on a tag push |
 
 ## Prerequisites for the publish path
@@ -40,7 +40,7 @@ All three have to exist before `publish.yml` can get through:
 
 ```bash
 # 1. the release commit and tag are prepared as usual, then publish **that** tag:
-gh workflow run publish.yml --repo aliyun/dbt-maxcompute -f tag=v1.12.2
+gh workflow run publish.yml --repo aliyun/dbt-maxcompute -f tag='<tag>'   # the tag you cut; see the note below about tags published so far
 gh run watch                                      # or: gh run list --workflow publish.yml
 
 # 2. verify what actually landed, from the outside:
@@ -51,16 +51,18 @@ rel = d["releases"]
 for v in sorted(rel)[-3:]:
     print(v, [u["upload_time_iso_8601"] for u in rel[v]])
 '
-gh release view v1.12.2 --repo aliyun/dbt-maxcompute
+gh release view '<tag>' --repo aliyun/dbt-maxcompute
 ```
 
-Use the version number you actually tagged; `v1.12.2` above is a placeholder for "the next
-release". **Tags cut before this workflow existed are refused on purpose**: `v1.12.1` and
-earlier do not contain `scripts/publish_gate.py` or `tests/maxcompute_gating.py`, so the
-first step of the run stops with `that predates the publish gate`. That is not a bug to
-work around - re-publishing a pre-gate tag would mean shipping a version no run can prove
-was tested against a live MaxCompute project. To release one of those tags anyway, cut a
-new patch tag from a commit that carries the gate.
+**No tag that exists today can be published through this path, by design.** Checked on
+2026-12-15 against all 49 tags in this repository: none of them contains
+`scripts/publish_gate.py`, so the first step stops with `that predates the publish gate`
+whichever tag you type. The published ones (`v1.11.3` .. `v1.13.2` and the `v1.12.2b*`
+previews) all predate this file. Do not read that as a bug to work
+around - re-publishing a pre-gate tag would mean shipping a version no run can prove was
+tested against a live MaxCompute project. The first tag this path can actually publish is one
+cut from a commit that carries the gate, i.e. one that includes this file; `<tag>` above and
+below means that tag, and nothing above is a literal to copy.
 
 ### What counts as verified
 
