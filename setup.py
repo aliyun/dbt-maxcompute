@@ -52,7 +52,7 @@ setup(
     install_requires=[
         "dbt-common>=1.10,<2.0",
         "dbt-adapters>=1.19.0,<2.0",
-        "pyodps>=0.12.0",  # latest
+        "pyodps>=0.13.0",  # CredentialProviderAccount provides _refresh_lock since 0.13.0.
         "alibabacloud_credentials>=0.3.6",  # latest
         "pandas>=0.17.0",
         # add dbt-core to ensure backwards compatibility of installation, this is not a functional dependency

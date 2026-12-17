@@ -111,6 +111,7 @@ MaxCompute profiles accept the following fields.
 | `access_key_secret` | Access Key Secret used for authentication.                                                                  | **Required if using access key auth** |
 | `timezone`          | The Timezone used for MaxCompute.                                                                           | `"GMT"`                               |
 | `tunnel_endpoint`   | The tunnel endpoint URL used to fetch result from MaxCompute.                                               | **Auto detected by endpoint**         |
+| `idempotent_submission` | Retry interrupted offline SQL submissions with the same MaxCompute Job Guid. Disable for targets without server-side deduplication. | `true` |
 | `execution_mode`    | SQL execution engine. `"offline"` uses the standard batch engine; `"maxqa"` routes queries through MaxQA (MCQA V2) for interactive acceleration. | `"offline"` |
 | `quota_name`        | Interactive quota group name for MaxQA. When omitted, the server returns a default connection (if available). | -                                     |
 | `maxqa_fallback`    | Enable server-side fallback to offline when MaxQA cannot handle a query (e.g. DDL).                         | `true`                                |
@@ -125,6 +126,34 @@ MaxCompute profiles accept the following fields.
 | Other auth options  | Alternative authentication methods such as STS. See [Authentication Configuration](docs/authentication.md). | **Varies by auth type**               |
 
 > **Note**: Fields marked with "Required" must be explicitly specified in your configuration.
+
+### Recovering from interrupted offline SQL requests
+
+Offline SQL submissions use MaxCompute Job Guid deduplication by default.
+For an endpoint without this capability, set `idempotent_submission: false`
+in the target in `profiles.yml`. To check support, use PyODPS `run_sql` twice
+with the same read-only query and the same fresh `unique_identifier_id`.
+Verify that both calls return the same instance ID before using writes.
+
+The adapter assigns one Guid per logical submission. On transient connection
+errors, lost responses or pending deduplication (`ODPS-0424140`), it can
+retry up to four times with the same Guid. Backoff starts at 1, 2, 4 and 8
+seconds respectively, or the server's `Retry-After` in seconds if longer,
+plus up to 250 ms of jitter. The adapter starts no further retries after 60
+seconds. This window does not limit the running time of an accepted job.
+Once the instance ID is available, waiting and opening a result reader each
+allow one extra attempt on that instance. The adapter never rewinds a partially
+consumed result. Project and table metadata reloads allow one additional
+attempt after SDK retries, independently of this setting.
+
+SQL errors propagate without resubmission. The one adapter exception is a
+single offline `MERGE INTO` with a recognized commit conflict and a confirmed
+aborted instance. It may start a new job with a fresh Guid, up to ten jobs
+including the first. `SET dbt.retry=false;` disables adapter SQL retries
+for that statement. MaxQA, Python models and direct SDK calls outside the SQL
+cursor do not use this Guid retry mechanism. Separate statements and dbt runs
+do not share a Guid. Check job history and target partitions before rerunning
+a model after retries are exhausted.
 
 ### Run your dbt models
 
@@ -173,9 +202,45 @@ odps.sql.submit.mode: "script"
 odps.sql.python.version: "cp311"
 odps.sql.allow.cartesian: "true"
 odps.sql.allow.schema.evolution: "true"
-odps.table.append2.enable": "true"
+odps.table.append2.enable: "true"
 ```
 You can override these defaults by specifying your own `sql_hints` use model config. Your custom hints will be merged with the defaults — you do not need to repeat the entire list unless you want to change specific values.
+
+### Choose an incremental strategy
+
+The model query controls which rows dbt processes. Built-in incremental
+strategies handle the result as a batch of rows, keys, or whole partitions.
+By default, `merge` updates matching keys even when their values are unchanged.
+Repeating those updates can increase storage and downstream scan bytes.
+See [Incremental strategy costs](docs/incremental-strategy-costs.md) before
+choosing a strategy or replaying a batch.
+
+#### Update matched rows conditionally
+
+For a native MaxCompute incremental model using `merge` and a `unique_key`,
+set `merge_update_condition` (available since `1.12.2b4`) to update matched
+rows only when the condition is true. A model that replays order rows can
+compare its business columns with MaxCompute's NULL-safe equality operator.
+
+```sql
+{{ config(
+    materialized='incremental',
+    incremental_strategy='merge',
+    unique_key='order_id',
+    merge_update_condition="""
+        NOT (DBT_INTERNAL_SOURCE.amount <=> DBT_INTERNAL_DEST.amount)
+        OR NOT (DBT_INTERNAL_SOURCE.status <=> DBT_INTERNAL_DEST.status)
+    """
+) }}
+
+select * from {{ ref('stg_orders') }}
+```
+
+The condition goes in `WHEN MATCHED AND (...)`. New keys still insert, and
+`merge_update_columns` and `merge_exclude_columns` still control which columns
+are written on update. Include every business field whose changes should
+trigger an update. Omitting the condition updates every matched row as
+before. The condition applies only when an incremental MERGE runs.
 
 ### DLF Paimon models on external projects (EP v2)
 
@@ -209,10 +274,10 @@ partition keys can run in parallel.
 ### Model Hooks
 
 `pre-hook` and `post-hook` statements run as ordinary MaxCompute SQL jobs.
-MaxCompute has no transactions, so a hook's `transaction` flag does not open or
-close one -- it decides the order the hooks run in, exactly as on other adapters:
-`transaction: false` pre-hooks run before the rest, and `transaction: false`
-post-hooks run after them, once the scratch relations are gone.
+dbt-maxcompute does not open a transaction across model and hook statements.
+The `transaction` flag controls the execution order. `transaction: false`
+pre-hooks run first, and `transaction: false` post-hooks run after the adapter
+cleans up scratch relations.
 
 ```yaml
 models:
@@ -234,9 +299,12 @@ failing model leaves whatever its earlier hooks already wrote.
 
 #### Compact an automatic partition on demand
 
-Use the built-in macro as a model post-hook. It reads the partition column name
-from the target table, including any custom name on an automatically partitioned
-table. The target must be transactional with one partition column.
+Use the built-in macro (available since `1.12.2b5`) as a model post-hook. It
+reads the partition column name from the target table, including any custom
+name on an automatically partitioned table. The target must be transactional
+with one partition column. Compaction reads and rewrites data using compute
+resources. A failed compaction can fail the dbt run after the model write
+has committed. See [when to compact](docs/incremental-strategy-costs.md#compact-affected-partitions).
 
 ```sql
 {{ config(post_hook="{{ dbt.compact_partition(this, var('compact_partition', none)) }}") }}
@@ -249,6 +317,19 @@ value for the table's partition granularity.
 ```bash
 dbt run --select core_header --vars '{"compact_partition":"2026-01-01"}'
 ```
+
+#### Compact a whole transactional table
+
+Add `dbt.compact_table` as a model post-hook to submit `COMPACT MAJOR` after a
+successful model run. Set `max_partition_count` to pass the MaxCompute job
+setting `odps.merge.max.partition.count`. Omit it to use the service default.
+
+```sql
+{{ config(post_hook="{{ dbt.compact_table(this, max_partition_count=200) }}") }}
+```
+
+For on-demand maintenance, set `enabled=var('compact_all', false)` and run
+the model with `--vars '{"compact_all": true}'` when needed.
 
 ### MaxQA (Interactive Query Acceleration)
 
@@ -387,35 +468,9 @@ the returned DataFrame before writing each batch. For what a `microbatch` batch
 actually writes - partition scoping, replay, late data, and the profile
 `timezone` dependency - see [Microbatch models](docs/microbatch-support.md).
 
-For a native MaxCompute incremental model using `merge` and a `unique_key`,
-set `merge_update_condition` to update matched rows only when a SQL condition
-is true. For example, a model that replays previously loaded order rows can
-compare the relevant business columns with MaxCompute's NULL-safe equality
-operator:
-
-```sql
-{{ config(
-    materialized='incremental',
-    incremental_strategy='merge',
-    unique_key='order_id',
-    merge_update_condition="""
-        NOT (DBT_INTERNAL_SOURCE.amount <=> DBT_INTERNAL_DEST.amount)
-        OR NOT (DBT_INTERNAL_SOURCE.status <=> DBT_INTERNAL_DEST.status)
-    """
-) }}
-
-select * from {{ ref('stg_orders') }}
-```
-
-The condition goes in `WHEN MATCHED AND (...)`. New keys still insert, and
-`merge_update_columns` and `merge_exclude_columns` still control which columns
-are written on update. Include every business field whose changes should
-trigger an update. Omitting the condition updates every matched row as
-before. The condition applies only when an incremental MERGE runs.
-
-Writes are failure-safe: table models and Python full refreshes build an
-intermediate relation and swap it only after the MaxFrame DAG succeeds. Failed
-DAG output relations are removed with bounded retries. Automatic-partition
+Python table models and Python incremental full refreshes replace the target
+after the MaxFrame DAG succeeds and the intermediate table is ready. The
+adapter uses bounded retries to remove failed DAG outputs. Automatic-partition
 staging tables use lifecycle `1` and are cleaned before reuse and after a
 successful run. Transient DAG transport errors are retried in a new MaxFrame
 session (`maxframe_retries`, default `2`). The compiled Python model is
@@ -503,9 +558,10 @@ dbt-core 1.11.2 + dbt-maxcompute 1.11.3b3 run on 2026-09-25 against a three-tier
 
 Two things to watch when installing these packages:
 
-* Several `packages.yml` files reference a branch (`revision: main`) instead of a tag, so a build is
-  only reproducible if you commit `package-lock.yml`; `dbt-data-reliability` has no release tag yet.
-  Pinned refs and the lock-file workflow are spelled out below (checked against the live remotes on 2026-10-29).
+* As of 2026-11-08, one root `packages.yml` still installs from a branch (`elementary`: revision `main`),
+  and `dbt-data-reliability` uses an open hub version range instead of a pinned tag, so a build is only
+  reproducible if you commit `package-lock.yml`; `dbt-data-reliability` has no release tag of its own.
+  Pinned refs and the lock-file workflow are spelled out below (each row states the date its ref was read from the live remote).
 * dbt needs a three-tier MaxCompute project (`project.schema.table`). On a two-tier project, `dbt build`
   fails up front with `ODPS-0110061 Invalid database operations on two-tier model`.
 
@@ -537,16 +593,18 @@ of truth, and it is what a rebuild months later runs.
 
 | Package | `revision:` | why |
 |---|---|---|
-| [dbt-utils](https://github.com/dingxin-tech/dbt-utils) | `a8f1c6f612da282aa05655d6d3a70beccf516700` | the `1.3.0-mc.1` tag is `3463ce1e4…` while `main` is `a8f1c6f61…`; pin the sha you actually tested |
-| [dbt-date](https://github.com/dingxin-tech/dbt-date) | `0.10.1-mc.1` | tag, and it equals `main` (`80b5dca27…`) |
-| [dbt-expectations](https://github.com/dingxin-tech/dbt-expectations) | `5882c035c43d4487ca99732a40fcf31b9605cd7b` | the `0.10.4-mc.1` tag is `2c896488f…` while `main` is `5882c035c…`; pin the sha you actually tested |
-| [dbt-project-evaluator](https://github.com/dingxin-tech/dbt-project-evaluator) | `d603d32b2c25e02fc965cd31ba1f8cf7c8c81103` | the `1.0.0-mc.1` tag is `d0a400e7a…` while `main` is `d603d32b2…`; pin the sha you actually tested |
-| [elementary](https://github.com/dingxin-tech/elementary) | `0.16.4-mc.1` | tag, and it equals `main` (`684a0d21b…`) |
-| [dbt-data-reliability](https://github.com/dingxin-tech/dbt-data-reliability) | `9ec0685e6f47ba78b3c1aa574f6ab34c657a904f` | no release tag exists in this repository, so a sha is the only immutable ref |
+| [dbt-utils](https://github.com/dingxin-tech/dbt-utils) | `a8f1c6f612da282aa05655d6d3a70beccf516700` | the `1.3.0-mc.1` tag points at `3463ce1e4…`; this cell is the sha that `main` pointed at on 2026-11-05 |
+| [dbt-date](https://github.com/dingxin-tech/dbt-date) | `0.10.1-mc.1` | tag, and `main` pointed at it on 2026-11-07 |
+| [dbt-expectations](https://github.com/dingxin-tech/dbt-expectations) | `5882c035c43d4487ca99732a40fcf31b9605cd7b` | the `0.10.4-mc.1` tag points at `2c896488f…`; this cell is the sha that `main` pointed at on 2026-11-05 |
+| [dbt-project-evaluator](https://github.com/dingxin-tech/dbt-project-evaluator) | `d603d32b2c25e02fc965cd31ba1f8cf7c8c81103` | the `1.0.0-mc.1` tag points at `d0a400e7a…`; this cell is the sha that `main` pointed at on 2026-11-07 |
+| [elementary](https://github.com/dingxin-tech/elementary) | `0.16.4-mc.1` | tag, and `main` pointed at it on 2026-11-07 |
+| [dbt-data-reliability](https://github.com/dingxin-tech/dbt-data-reliability) | `9ec0685e6f47ba78b3c1aa574f6ab34c657a904f` | no release tag exists in this repository, so a sha is the only immutable ref (the sha that `master` pointed at on 2026-11-07) |
 
 If you need code that is newer than a package's tag, pin the full commit sha of the branch you
 tested rather than the branch name, and say so in your project's `packages.yml` comment: a named
-branch silently changes underneath every install.
+branch silently changes underneath every install. The dates in the table say when that ref was
+read, not what it points at today - re-check a branch tip with
+`git ls-remote --heads --tags https://github.com/dingxin-tech/<package>.git` before changing a pin.
 
 To upgrade a dependency: change the ref, `rm -rf dbt_packages package-lock.yml && dbt deps`,
 re-run `dbt build` against a three-tier project, and commit `packages.yml` together with the new
@@ -573,7 +631,7 @@ Due to MaxCompute engine characteristics, the following limitations apply:
 | Limitation | Description |
 |------------|-------------|
 | **No rowcount support** | MaxCompute does not return the number of affected rows after DML operations. The `rows_affected` field in adapter responses will not be available. |
-| **No transaction support** | MaxCompute does not support traditional database transactions. `BEGIN`, `COMMIT`, and `ROLLBACK` operations are no-ops. |
+| **No dbt-wide transaction** | dbt-maxcompute does not open or commit a transaction across the staging, target write, and hook jobs. Check the warehouse job and target state before retrying a failed run. |
 | **No index DDL** | MaxCompute has no `CREATE INDEX`. dbt accepts an `indexes:` config but the adapter never applies it, so models that rely on it get no index and no warning. |
 | **Incremental full refresh is not atomic** | `dbt run --full-refresh` on an incremental SQL model, including `truncate_insert`, drops the existing table and rebuilds it in place, instead of building a scratch relation and renaming. A build that fails midway leaves the previous version gone. Configure `full_refresh=false` to keep a `truncate_insert` target even during `--full-refresh`. |
 | **Declared-width columns are widened before an incremental write** | MaxCompute truncates an over-long value on insert without failing the job, so dbt-core's column-widening pass has to run *before* the merge, and it now does: `adapter.expand_target_column_types` submits `alter table ... change column` and the target keeps the incoming value. Two kinds of column are left alone because MaxCompute refuses to re-type them at all -- primary key and partition columns -- and a column that keeps a declared width against an unbounded `string` source; both are reported in the run log instead of losing characters quietly. Set `expand_column_types` on a model to choose: `bounded` (default) never drops a declared width, `widen` also turns such a column into unbounded `string` so no value can be lost, `off` restores the previous behaviour of never touching the target schema. Widening cannot be undone: MaxCompute rejects `string -> varchar(n)`. |

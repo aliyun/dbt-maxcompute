@@ -1,4 +1,4 @@
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -13,6 +13,8 @@ from odps.types import PartitionSpec
 def target():
     relation = MaxComputeRelation.create(database="sales", schema="core", identifier="header")
     adapter = Mock()
+    adapter._compact_relation_name = MaxComputeAdapter._compact_relation_name
+    adapter._execute_compaction = MethodType(MaxComputeAdapter._execute_compaction, adapter)
     table = adapter.get_odps_table_by_relation.return_value
     table.is_transactional = True
     table.table_schema.partitions = [SimpleNamespace(name="sale_day")]
@@ -73,3 +75,26 @@ def test_compaction_task_errors_fail_the_hook(target, task_results, message):
 
     with pytest.raises(DbtRuntimeError, match=f"test-instance: {message}"):
         MaxComputeAdapter.compact_partition(adapter, relation, "2026-01-01")
+
+
+@pytest.mark.parametrize("max_partition_count", [None, 200])
+def test_whole_table_compaction_passes_the_optional_job_setting(target, max_partition_count):
+    adapter, relation, table, _ = target
+    hints = {"odps.merge.task.mode": "service"}
+    if max_partition_count is not None:
+        hints["odps.merge.max.partition.count"] = str(max_partition_count)
+
+    MaxComputeAdapter.compact_table(adapter, relation, max_partition_count)
+
+    table.exist_partition.assert_not_called()
+    adapter.get_odps_client.return_value.execute_sql.assert_called_once_with(
+        "ALTER TABLE sales.core.header COMPACT MAJOR", hints=hints, default_schema="core"
+    )
+
+
+@pytest.mark.parametrize("max_partition_count", [0, -1, True, "200", 1.5])
+def test_invalid_partition_limit_is_not_submitted(target, max_partition_count):
+    adapter, relation, _, _ = target
+    with pytest.raises(DbtRuntimeError, match="max_partition_count to be a positive integer"):
+        MaxComputeAdapter.compact_table(adapter, relation, max_partition_count)
+    adapter.get_odps_table_by_relation.assert_not_called()

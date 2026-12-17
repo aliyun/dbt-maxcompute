@@ -25,6 +25,8 @@ adapter 先检查分区，再提交 `INSERT OVERWRITE`。两个任务可能同�
 
 新表由单个任务完成建表和首次写入，再交给其他任务使用。首次写入失败时，已创建的表可能保留为空表。遇到超时或连接中断，先确认作业结果和目标分区状态，再决定是否重跑。
 
+每轮提供一个完整的新分区。adapter 会筛选输出行，但源端能否只扫描这个分区取决于 SQL 和实际执行计划。重跑前先核对原作业是否已写入。源读取和目标写入的计费口径见 [MaxCompute 计算费用](https://www.alibabacloud.com/help/zh/maxcompute/computing-pricing-pay-as-you-go)。 使用原生 MaxCompute 目标表时，参考[增量策略成本指南](incremental-strategy-costs.md)。
+
 ## 新增静态分区
 
 在 SQL 模型中使用 `partition_by` 声明分区列，并通过 `partition_values` 提供每个分区列的值。模型查询需要返回分区列，adapter 会筛选本次目标分区的数据。已有目标表的分区列及其顺序必须与 `partition_by` 一致。

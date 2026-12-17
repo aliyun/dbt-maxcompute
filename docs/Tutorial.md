@@ -66,6 +66,10 @@ Done. PASS=1 WARN=0 ERROR=0 SKIP=0 TOTAL=1
 
 To modify the materialization of models, refer to [Change the way your model is materialized](https://docs.getdbt.com/guides/manual-install#change-the-way-your-model-is-materialized).
 
+Before changing a model to `incremental`, match the strategy to the data your model
+returns. Review [scan, write, and replay costs](incremental-strategy-costs.md)
+before scheduling it.
+
 ## Create Relationships Among Multiple Models
 
 Refer to [Build models on top of other models](https://docs.getdbt.com/guides/manual-install#build-models-on-top-of-other-models). We will split the original `customer.sql` file into three models:
