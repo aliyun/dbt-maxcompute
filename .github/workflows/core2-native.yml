@@ -1,6 +1,11 @@
 name: Core 2 native payloads
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Native platform to build (blank for all)
+        required: false
+        type: string
   push:
     branches: ["codex/core2-wheel-2.0.0a1"]
     paths: [".github/workflows/core2-native.yml", "core2/wheel/native.sh", "core2/patches/**"]
@@ -9,28 +14,39 @@ permissions:
   contents: read
 
 jobs:
+  targets:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          SUBJECT: ${{ github.event.head_commit.message }}
+        shell: python
+        run: |
+          import json, os, re
+          platforms = [
+              dict(os="ubuntu-24.04", container="quay.io/pypa/manylinux_2_28_x86_64", platform="manylinux_2_28_x86_64", protoc="linux-x86_64"),
+              dict(os="ubuntu-24.04-arm", container="quay.io/pypa/manylinux_2_28_aarch64", platform="manylinux_2_28_aarch64", protoc="linux-aarch_64"),
+              dict(os="macos-26", platform="macosx_12_0_arm64", protoc="osx-universal_binary"),
+              dict(os="macos-15-intel", platform="macosx_12_0_x86_64", protoc="osx-universal_binary"),
+              dict(os="windows-2025", platform="win_amd64", protoc="win64"),
+          ]
+          selected = os.environ["PLATFORM"]
+          override = re.search(r"\[target=([\w.]+)\]", os.environ["SUBJECT"])
+          if override:
+              selected = override[1]
+          result = [item for item in platforms if not selected or item["platform"] == selected]
+          if not result:
+              raise SystemExit("Unknown target")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("matrix=" + json.dumps({"include": result}), file=output)
   native:
+    needs: targets
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            container: quay.io/pypa/manylinux_2_28_x86_64
-            platform: manylinux_2_28_x86_64
-            protoc: linux-x86_64
-          - os: ubuntu-24.04-arm
-            container: quay.io/pypa/manylinux_2_28_aarch64
-            platform: manylinux_2_28_aarch64
-            protoc: linux-aarch_64
-          - os: macos-26
-            platform: macosx_12_0_arm64
-            protoc: osx-universal_binary
-          - os: macos-15-intel
-            platform: macosx_12_0_x86_64
-            protoc: osx-universal_binary
-          - os: windows-2025
-            platform: win_amd64
-            protoc: win64
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     container:
       image: ${{ matrix.container }}
@@ -62,7 +78,11 @@ jobs:
         run: |
           core2/build.sh build --prepare-only
           curl --retry 3 -fsSL https://github.com/protocolbuffers/protobuf/releases/download/v29.4/protoc-29.4-${{ matrix.protoc }}.zip -o build/protoc.zip
-          unzip -oq build/protoc.zip -d build/pb
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            pwsh -NoProfile -Command 'Expand-Archive -Path build/protoc.zip -DestinationPath build/pb'
+          else
+            unzip -oq build/protoc.zip -d build/pb
+          fi
       - name: Build the matched driver and CLI
         run: core2/wheel/native.sh
       - uses: actions/upload-artifact@v4
