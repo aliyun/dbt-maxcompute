@@ -14,7 +14,7 @@ python -m pip install dbt-maxcompute==2.0.0a1
 dbt --version
 ```
 
-On Windows use `python -m venv .venv` and `.venv\Scripts\Activate.ps1` in PowerShell. Run the same pip and dbt commands after activation. The CLI reports dbt-oss 2.0.15. The preview omits the Python adapter API and embedded web UI. For dbt 1.x use `dbt-maxcompute<2` in a separate environment.
+On Windows use `python -m venv .venv` and `.venv\Scripts\Activate.ps1` in PowerShell. Run the same pip and dbt commands after activation. The Windows CLI requires the x64 Visual C++ runtime (VCRUNTIME140.dll). The CLI reports dbt-oss 2.0.15. The preview omits the Python adapter API and embedded web UI. For dbt 1.x use `dbt-maxcompute<2` in a separate environment.
 
 Skip the source build when using a wheel. To run the example below, start in the repository's `core2` directory. After activation you can use `dbt` in place of `"$BUILD/bin/dbt"`. For packaging instructions see [Building wheels](wheel/BUILD.md).
 

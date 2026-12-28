@@ -1,16 +1,17 @@
 name: Core 2 PyPI install check
 on:
-  push:
-    branches: ["codex/core2-wheel-2.0.0a1"]
-    paths: [".github/workflows/core2-wheel-check.yml"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  windows:
-    runs-on: windows-2025
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-15-intel, windows-2025]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -20,8 +21,16 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install the pinned preview from PyPI and load the driver
+        shell: bash
         run: |
           python -m venv check
-          check/Scripts/python.exe -m pip install --index-url https://pypi.org/simple --no-cache-dir dbt-maxcompute==2.0.0a1
-          check/Scripts/python.exe -m pip check
-          check/Scripts/python.exe core2/wheel/smoke.py
+          py=check/bin/python
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py=check/Scripts/python.exe
+          fi
+          "$py" -m pip install --index-url https://pypi.org/simple --no-cache-dir dbt-maxcompute==2.0.0a1
+          "$py" -m pip check
+          "$py" core2/wheel/smoke.py
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            core2/check.sh check
+          fi
