@@ -140,14 +140,44 @@ declares "the dbt Core 1.11 compatibility line". Both suites passed on both
 resolutions here, but the declared window is a compatibility statement about the
 adapter, not about this test entry, and this change does not alter it.
 
-## Run it in CI
+## Verify the release pipeline
+
+In **Actions → Publish to PyPI → Run workflow**, select `master`. This runs the
+release tests and build, and checks the PyPI token exchange in a separate job.
+It does not upload a distribution to PyPI or create a GitHub release.
+A push of a `v*` tag must match the version in
+`dbt/adapters/maxcompute/__version__.py` before publication.
+
+Configure the `dbt-release-tests` environment to allow only the `master` branch
+and `v*` tags. Use a dedicated RAM role that trusts this repository's GitHub
+OIDC environment subject, and grant it access only to the test project. Set
+these environment secrets:
+
+- `ALIBABA_CLOUD_OIDC_PROVIDER_ARN`, `ALIBABA_CLOUD_ROLE_ARN` and
+  `ALIBABA_CLOUD_OIDC_AUDIENCE` identify the provider, test role and audience.
+- `DBT_PROFILE_YAML` contains one MaxCompute target mapping, as shown below.
+  The credential chain uses the temporary credentials from the OIDC step.
+
+```yaml
+type: maxcompute
+project: your_three_tier_project
+schema: default
+endpoint: https://service.cn-hangzhou.maxcompute.aliyun.com/api
+auth_type: chain
+```
+
+For PyPI, register this repository, `release.yml` and the `pypi` environment
+as a [trusted publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/).
+Restrict the environment to the same branch and tag patterns.
+
+## Run the separate SQL integration workflow
 
 `.github/workflows/integration.yml` runs on push to `master`/`develop`, on pull
 requests, and on a manual dispatch (with an optional `pytest -k` expression).
 
-* Credentials come from the repository secret `DBT_PROFILE_YAML`, the same
-  secret the release workflow uses: the profile mapping above, written to the
-  runner's temporary directory with mode `600` and never echoed.
+* This workflow reads a separate repository secret, `DBT_PROFILE_YAML`.
+  It cannot see the release environment secrets and does not assume the release
+  role. The runner writes the profile with mode `600` in its temporary directory.
 * A workflow triggered by a **pull request from a fork cannot read secrets**.
   The `gate` job reports that case as `integration: NOT RUN`, and the
   integration job stays *skipped* (grey) - it does not run and does not turn
@@ -159,27 +189,5 @@ requests, and on a manual dispatch (with an optional `pytest -k` expression).
 * The script writes the case counts and the verdict into the job summary, so
   "how many cases actually ran" is visible without opening the log.
 
-### Two repository settings this workflow needs
-
-Both were read from the GitHub API on 2026-09-25; re-check before acting on them.
-
-1. **The workflow file is currently registered as disabled.** `GET
-   /repos/aliyun/dbt-maxcompute/actions/workflows` lists
-   `.github/workflows/integration.yml` as `state: disabled_manually` (entry
-   created 2024-10-28, last changed 2024-11-13) with **zero recorded runs**;
-   `master` still carries the file as 0 bytes (`git cat-file -s
-   master:.github/workflows/integration.yml` -> `0`). Someone with repository
-   admin rights has to enable the workflow after the merge, or it will not run
-   at all no matter what the file contains.
-2. **`DBT_PROFILE_YAML` looks unset.** The most recent release run
-   (`v1.11.3b3`, 2026-08-26) failed in the `Prepare MaxCompute test profile`
-   step, whose first command is `test -n "$DBT_PROFILE_YAML"`, and every later
-   job - including the release functional tests - was `skipped`. A secret added
-   since then would not show in that old run, so the live answer is whatever the
-   next run says: with no secret, `gate` reports `integration: BLOCKED` and
-   fails on push/manual runs, which is the intended behaviour rather than a bug.
-
-Until both are sorted out, the credential-free half of the gate is what CI
-actually exercises: `tests/unit/test_maxcompute_gating.py` (10 cases) runs in
-the ordinary `main.yml` job, on fork pull requests included, and it is what
-keeps "we never reached a server" from being reported as a passing integration.
+This integration workflow must be enabled separately and needs its own test
+identity. Enabling release checks does not turn it on.
