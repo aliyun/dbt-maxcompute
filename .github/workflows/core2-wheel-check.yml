@@ -1,4 +1,4 @@
-name: Core 2 Windows wheel check
+name: Core 2 PyPI install check
 on:
   push:
     branches: ["codex/core2-wheel-2.0.0a1"]
@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   windows:
@@ -20,17 +19,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52278300652
-          name: native-win_amd64
-          path: payload
-      - name: Test packaging with the matched Windows payload
+      - name: Install the pinned preview from PyPI and load the driver
         run: |
-          python core2/wheel/test_pack.py
-          python core2/wheel/pack.py win_amd64 payload payload/ADBC-NOTICE dist
           python -m venv check
-          check/Scripts/python.exe -m pip install --no-index --find-links dist dbt-maxcompute==2.0.0a1
+          check/Scripts/python.exe -m pip install --index-url https://pypi.org/simple --no-cache-dir dbt-maxcompute==2.0.0a1
           check/Scripts/python.exe -m pip check
           check/Scripts/python.exe core2/wheel/smoke.py
