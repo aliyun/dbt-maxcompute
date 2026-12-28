@@ -1,0 +1,1391 @@
+diff --git a/adbc/README.md b/adbc/README.md
+index c6331eafff768aa7c1ea8d07a63b4fe570f3eb02..b2dc75cff1fedf7befd5dfd9d4fb1d15d4f8545f 100644
+--- a/adbc/README.md
++++ b/adbc/README.md
+@@ -21,7 +21,7 @@ allows building this driver and the SDK from one checkout.
+ | --- | --- |
+ | Connect and inspect | AK or explicit STS credentials, driver information, and the configured catalog and schema. |
+ | Configure execution | String and typed query options on databases, connections, and statements. |
+-| Browse metadata | `GetObjects` lists catalogs, schemas, tables, and columns within the connected project. It supports search patterns and table type filters. Two-level projects use an unnamed schema. |
++| Browse metadata | `GetObjects` lists catalogs, schemas, tables, and columns in the connected project or an explicitly requested project. It supports search patterns and table type filters. Two-level projects use an unnamed schema. |
+ | Describe tables | `GetTableTypes` reports five MaxCompute object types. `GetTableSchema` returns typed data columns followed by partition columns. |
+ | Read statistics | `GetStatistics` exposes cached row counts for managed, unpartitioned tables when MaxCompute reports them. `GetStatisticNames` returns an empty list because the row count uses the standard ADBC key. |
+ | Query and stream | Non-parameterized SQL returns Arrow batches with the server's field types. Empty results retain their schema. |
+@@ -151,6 +151,23 @@ with dbapi.connect(
+             print(batch)
+ ```
+
++## Read an external catalog
++
++For a source in a different project, pass the project as the catalog and the
++namespace as the schema. Set the database option `maxcompute.exact_catalog`
++to `true` for clients such as dbt that pass a literal project name to
++`GetObjects`. This prevents an underscore in `sales_raw` from matching
++`salesXraw`. The default is `false`. Schema and table filters still use
++SQL patterns. `GetTableSchema` always takes a literal name.
++
++For a project bound to an external catalog, discovery reads the project
++binding and submits `SHOW SCHEMAS`, `SHOW TABLES` and `DESC EXTENDED` in
++the source project. Allow read access to that metadata and permission to
++run these queries. If the project document returns HTTP 403 or 404, the
++driver tries native metadata APIs. An external catalog may be invisible
++through those APIs. Data columns precede partition columns in the Arrow
++schema. The latter carry `maxcompute.partition=true`.
++
+ ## Write data
+
+ Set a SQL statement and call `execute_update()` to run DDL or DML through the
+diff --git a/adbc/driver/authorization.go b/adbc/driver/authorization.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9a5b84e0bb9bb16d2a0d8c687a4473fc696f271
+--- /dev/null
++++ b/adbc/driver/authorization.go
+@@ -0,0 +1,83 @@
++// Licensed under the Apache License, Version 2.0.
++
++package driver
++
++import (
++	"context"
++	"encoding/json"
++	"strings"
++
++	"github.com/aliyun/aliyun-odps-go-sdk/odps"
++	"github.com/aliyun/aliyun-odps-go-sdk/odps/security"
++	"github.com/apache/arrow-adbc/go/adbc"
++	"github.com/apache/arrow-go/v18/arrow"
++	"github.com/apache/arrow-go/v18/arrow/array"
++)
++
++const authorizationProjectOption = "maxcompute.authorization_project"
++
++func (st *statement) authorizationQuery(ctx context.Context) (string, error) {
++	if st.query == "" {
++		return "", st.ErrorHelper.Errorf(adbc.StatusInvalidState, "set an authorization query first")
++	}
++	if err := ctx.Err(); err != nil {
++		return "", operationError("run authorization query", err, "")
++	}
++	scoped, err := st.connection.service.WithScope(odps.Scope{Project: st.authorizationProject})
++	if err != nil {
++		return "", st.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "invalid authorization project")
++	}
++	manager := security.NewSecurityManager(scoped.RestClient(), scoped.Scope().Project)
++	sql := strings.TrimSpace(st.query)
++	if strings.HasPrefix(sql, "/*") {
++		if _, suffix, ok := strings.Cut(sql, "*/"); ok {
++			sql = strings.TrimSpace(suffix)
++		}
++	}
++	result, err := manager.RunQuery(sql, true, "")
++	if err != nil {
++		return "", operationError("run authorization query", err, "")
++	}
++	return result, nil
++}
++
++func (st *statement) readGrants(ctx context.Context) (array.RecordReader, int64, error) {
++	result, err := st.authorizationQuery(ctx)
++	if err != nil {
++		return nil, -1, err
++	}
++	var grants struct {
++		ACL map[string][]struct {
++			Action    []string
++			Principal []string
++		}
++	}
++	if err := json.Unmarshal([]byte(result), &grants); err != nil {
++		return nil, -1, st.ErrorHelper.Errorf(adbc.StatusInvalidData, "invalid authorization response")
++	}
++	schema := arrow.NewSchema([]arrow.Field{
++		{Name: "grantee", Type: arrow.BinaryTypes.String},
++		{Name: "privilege_type", Type: arrow.BinaryTypes.String},
++	}, nil)
++	builder := array.NewRecordBuilder(st.connection.Alloc, schema)
++	defer builder.Release()
++	grantee := builder.Field(0).(*array.StringBuilder)
++	privilege := builder.Field(1).(*array.StringBuilder)
++	for _, acl := range grants.ACL[""] {
++		for _, principal := range acl.Principal {
++			user, ok := strings.CutPrefix(principal, "user/")
++			if !ok {
++				continue
++			}
++			user, _, _ = strings.Cut(user, "(")
++			for _, action := range acl.Action {
++				grantee.Append(strings.TrimSpace(user))
++				privilege.Append(strings.ToLower(action))
++			}
++		}
++	}
++	record := builder.NewRecordBatch()
++	defer record.Release()
++	reader, err := array.NewRecordReader(schema, []arrow.RecordBatch{record})
++	return reader, -1, err
++}
+diff --git a/adbc/driver/credentials.go b/adbc/driver/credentials.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6579b080e8f806c96b492f3db20c0e592c57a4f1
+--- /dev/null
++++ b/adbc/driver/credentials.go
+@@ -0,0 +1,106 @@
++// Licensed under the Apache License, Version 2.0.
++
++package driver
++
++import (
++	"errors"
++	"strconv"
++
++	"github.com/aliyun/aliyun-odps-go-sdk/odps/account"
++	"github.com/aliyun/credentials-go/credentials"
++	"github.com/apache/arrow-adbc/go/adbc"
++)
++
++func configuredAccount(options map[string]string) (account.Account, error) {
++	authType := options["maxcompute.auth_type"]
++	id := options[adbc.OptionKeyUsername]
++	key := options[adbc.OptionKeyPassword]
++	token := options["maxcompute.security_token"]
++	switch authType {
++	case "", "access_key", "sts":
++		if id == "" && key == "" && token == "" && authType != "sts" {
++			return nil, nil // Preserve the driver's existing environment fallback.
++		}
++		if id == "" || key == "" {
++			return nil, errors.New("MaxCompute username and password are required together")
++		}
++		if authType == "sts" && token == "" {
++			return nil, errors.New("maxcompute.security_token is required for STS")
++		}
++		if token != "" {
++			return account.NewStsAccount(id, key, token), nil
++		}
++		return account.NewAliyunAccount(id, key), nil
++	case "bearer":
++		token := options["maxcompute.bearer_token"]
++		if token == "" {
++			return nil, errors.New("maxcompute.bearer_token is required")
++		}
++		return account.NewBearerTokenAccount(token), nil
++	case "chain":
++		provider, err := credentials.NewCredential(nil)
++		if err != nil {
++			return nil, errors.New("invalid MaxCompute credential chain")
++		}
++		return account.NewStsAccountWithCredential(provider), nil
++	case "ram_role_arn", "oidc_role_arn", "ecs_ram_role", "credentials_uri", "rsa_key_pair":
++		return providerAccount(authType, options)
++	default:
++		return nil, errors.New("unsupported MaxCompute auth_type")
++	}
++}
++
++func providerAccount(authType string, options map[string]string) (account.Account, error) {
++	value := func(key string) *string {
++		if text := options["maxcompute."+key]; text != "" {
++			return &text
++		}
++		return nil
++	}
++	config := &credentials.Config{
++		Type: &authType, RoleArn: value("role_arn"), RoleSessionName: value("role_session_name"),
++		OIDCProviderArn: value("oidc_provider_arn"), OIDCTokenFilePath: value("oidc_token_file_path"),
++		Policy: value("auth_policy"), RoleName: value("role_name"),
++		Host: value("auth_host"), Proxy: value("auth_proxy"), Url: value("credentials_uri"),
++		STSEndpoint: value("sts_endpoint"), PublicKeyId: value("public_key_id"),
++		PrivateKeyFile: value("private_key_file"), ExternalId: value("external_id"),
++	}
++	if id := options[adbc.OptionKeyUsername]; id != "" {
++		config.AccessKeyId = &id
++	}
++	if key := options[adbc.OptionKeyPassword]; key != "" {
++		config.AccessKeySecret = &key
++	}
++	for name, dest := range map[string]**int{
++		"role_session_expiration": &config.RoleSessionExpiration,
++		"duration_seconds":        &config.SessionExpiration,
++		"metadata_token_duration": &config.MetadataTokenDuration,
++		"auth_timeout":            &config.Timeout,
++		"auth_connect_timeout":    &config.ConnectTimeout,
++	} {
++		if text := value(name); text != nil {
++			number, err := strconv.Atoi(*text)
++			if err != nil || number <= 0 {
++				return nil, errors.New("MaxCompute credential durations and timeouts must be positive integers")
++			}
++			*dest = &number
++		}
++	}
++	for name, dest := range map[string]**bool{
++		"disable_imds_v1": &config.DisableIMDSv1,
++		"enable_imds_v2":  &config.EnableIMDSv2,
++	} {
++		if text := value(name); text != nil {
++			enabled, err := strconv.ParseBool(*text)
++			if err != nil {
++				return nil, errors.New("MaxCompute metadata credential flags must be booleans")
++			}
++			*dest = &enabled
++		}
++	}
++	provider, err := credentials.NewCredential(config)
++	if err != nil {
++		return nil, errors.New("invalid MaxCompute credential provider configuration")
++	}
++	return account.NewStsAccountWithCredential(provider), nil
++}
+diff --git a/adbc/driver/dbt_error_test.go b/adbc/driver/dbt_error_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b6b49a0b41c1fb0c5d900ac4989a3810e840f68
+--- /dev/null
++++ b/adbc/driver/dbt_error_test.go
+@@ -0,0 +1,26 @@
++// Licensed under the Apache License, Version 2.0.
++
++package driver
++
++import (
++	"errors"
++	"strings"
++	"testing"
++)
++
++func TestSQLDiagnosticsForMessageOnlyClients(t *testing.T) {
++	failure := operationError("wait for SQL", errors.New("FAILED: ODPS-0130071: secret SQL and endpoint"), "test-instance")
++	if !strings.Contains(failure.Msg, "ODPS-0130071") || !strings.Contains(failure.Msg, "test-instance") || strings.Contains(failure.Msg, "secret") || len(failure.Details) != 2 {
++		t.Fatalf("unexpected SQL diagnostics: %q, %d details", failure.Msg, len(failure.Details))
++	}
++	for _, id := range []string{"", "https://invalid/secret", "test\nsecret", strings.Repeat("a", 129)} {
++		failure := operationError("wait for SQL", errors.New("FAILED: ODPS-0130071: secret SQL"), id)
++		if failure.Msg != "MaxCompute: wait for SQL (ODPS-0130071)" || len(failure.Details) != 1 {
++			t.Fatal("unsafe or missing instance identifier leaked into SQL diagnostics")
++		}
++	}
++	failure = operationError("wait for SQL", errors.New("private ODPS-0130071: private text"), "")
++	if failure.Msg != "MaxCompute: wait for SQL" || len(failure.Details) != 0 {
++		t.Fatal("free-form error text became a service code")
++	}
++}
+diff --git a/adbc/driver/driver.go b/adbc/driver/driver.go
+index 2c2630da6ee9fb20d249ad63ef4c87945025242a..f4a5bf794ee72724942b95e0cbb7f625d2ecd412 100644
+--- a/adbc/driver/driver.go
++++ b/adbc/driver/driver.go
+@@ -6,8 +6,10 @@ package driver
+ import (
+ 	"context"
+ 	"errors"
++	"maps"
+ 	"net/http"
+ 	"net/url"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -62,6 +64,22 @@ func (d *maxComputeDriver) NewDatabaseWithContext(_ context.Context, options map
+ 	if tunnelEndpoint != "" && !validEndpoint(tunnelEndpoint) {
+ 		return nil, d.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "maxcompute.tunnel_endpoint must be an HTTP or HTTPS Tunnel URL without credentials")
+ 	}
++	credential, err := configuredAccount(options)
++	if err != nil {
++		return nil, d.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "%s", err)
++	}
++	instanceOptions, err := instanceOptionsForDatabase(options)
++	if err != nil {
++		return nil, d.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "%s", err)
++	}
++	var exactCatalog bool
++	if raw, ok := options["maxcompute.exact_catalog"]; ok {
++		var err error
++		exactCatalog, err = strconv.ParseBool(raw)
++		if err != nil {
++			return nil, d.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "maxcompute.exact_catalog must be a boolean")
++		}
++	}
+ 	var queryTimeout time.Duration
+ 	if value := strings.TrimSpace(options[optionQueryTimeout]); value != "" {
+ 		var err error
+@@ -91,13 +109,38 @@ func (d *maxComputeDriver) NewDatabaseWithContext(_ context.Context, options map
+ 		DatabaseImplBase: base,
+ 		endpoint:         endpoint,
+ 		project:          project,
++		exactCatalog:     exactCatalog,
+ 		schema:           strings.TrimSpace(options["maxcompute.schema"]),
+ 		tunnelEndpoint:   tunnelEndpoint,
+ 		storageQuota:     strings.TrimSpace(options["maxcompute.storage_quota"]),
++		credential:       credential,
++		instanceOptions:  instanceOptions,
+ 		options:          &queryOptions{errors: d.ErrorHelper, timeout: queryTimeout, hints: hints},
+ 	}), nil
+ }
+
++func instanceOptionsForDatabase(config map[string]string) (*options.CreateInstanceOptions, error) {
++	switch config["maxcompute.execution_mode"] {
++	case "", "offline":
++		return nil, nil
++	case "maxqa":
++		fallback := true
++		if raw := config["maxcompute.maxqa_fallback"]; raw != "" {
++			var err error
++			fallback, err = strconv.ParseBool(raw)
++			if err != nil {
++				return nil, errors.New("maxcompute.maxqa_fallback must be a boolean")
++			}
++		}
++		return options.NewCreateInstanceOptions(options.WithMaxQAOptions(
++			options.WithMaxQAQuotaName(config["maxcompute.quota_name"]),
++			options.WithMaxQAFallback(config["maxcompute.maxqa_fallback_quota"], fallback),
++		)), nil
++	default:
++		return nil, errors.New("maxcompute.execution_mode must be offline or maxqa")
++	}
++}
++
+ func validEndpoint(endpoint string) bool {
+ 	u, err := url.Parse(endpoint)
+ 	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" &&
+@@ -106,12 +149,15 @@ func validEndpoint(endpoint string) bool {
+
+ type database struct {
+ 	driverbase.DatabaseImplBase
+-	endpoint       string
+-	project        string
+-	schema         string
+-	tunnelEndpoint string
+-	storageQuota   string
+-	options        *queryOptions
++	endpoint        string
++	project         string
++	exactCatalog    bool
++	schema          string
++	tunnelEndpoint  string
++	storageQuota    string
++	credential      account.Account
++	instanceOptions *options.CreateInstanceOptions
++	options         *queryOptions
+ }
+
+ func (db *database) GetOption(ctx context.Context, key string) (string, error) {
+@@ -134,7 +180,10 @@ func (db *database) GetOption(ctx context.Context, key string) (string, error) {
+ }
+
+ func (db *database) Open(ctx context.Context) (adbc.ConnectionWithContext, error) {
+-	credentials := account.AccountFromEnv()
++	credentials := db.credential
++	if credentials == nil {
++		credentials = account.AccountFromEnv()
++	}
+ 	if credentials == nil {
+ 		return nil, db.ErrorHelper.Errorf(adbc.StatusUnauthenticated, "MaxCompute credentials are required")
+ 	}
+@@ -159,6 +208,8 @@ func (db *database) Open(ctx context.Context) (adbc.ConnectionWithContext, error
+ 		service:            service,
+ 		storage:            storageClient,
+ 		options:            db.options.clone(),
++		instanceOptions:    db.instanceOptions,
++		exactCatalog:       db.exactCatalog,
+ 	}
+ 	connection := driverbase.NewConnectionBuilder(c).
+ 		WithTableTypeLister(c).
+@@ -170,12 +221,19 @@ func (db *database) Open(ctx context.Context) (adbc.ConnectionWithContext, error
+
+ type connection struct {
+ 	driverbase.ConnectionImplBase
+-	service *odps.Client
+-	storage *storage.Client
+-	options *queryOptions
++	service          *odps.Client
++	storage          *storage.Client
++	options          *queryOptions
++	instanceOptions  *options.CreateInstanceOptions
++	externalCatalogs sync.Map
++	exactCatalog     bool
+ }
+
+ func (c *connection) GetOption(ctx context.Context, key string) (string, error) {
++	if project, ok := strings.CutPrefix(key, "maxcompute.external_catalog_bound."); ok {
++		bound, err := c.externalCatalogBound(ctx, project)
++		return strconv.FormatBool(bound), err
++	}
+ 	switch key {
+ 	case adbc.OptionKeyCurrentCatalog:
+ 		return c.service.Scope().Project, nil
+@@ -206,13 +264,14 @@ func (c *connection) NewStatement(context.Context) (adbc.StatementWithContext, e
+
+ type statement struct {
+ 	driverbase.StatementImplBase
+-	connection *connection
+-	options    *queryOptions
+-	query      string
+-	ingest     ingestOptions
+-	bound      array.RecordReader
+-	mu         sync.Mutex
+-	active     *queryExecution
++	connection           *connection
++	options              *queryOptions
++	query                string
++	ingest               ingestOptions
++	authorizationProject string
++	bound                array.RecordReader
++	mu                   sync.Mutex
++	active               *queryExecution
+ }
+
+ func (st *statement) SetSqlQuery(_ context.Context, query string) error {
+@@ -283,6 +342,9 @@ func (st *statement) startExecution(ctx context.Context) *queryExecution {
+ }
+
+ func (st *statement) ExecuteQuery(ctx context.Context) (array.RecordReader, int64, error) {
++	if st.authorizationProject != "" {
++		return st.readGrants(ctx)
++	}
+ 	execution, err := st.beginExecution(ctx)
+ 	if err != nil {
+ 		return nil, -1, err
+@@ -318,6 +380,10 @@ func (st *statement) executeReadSession(execution *queryExecution) (*storage.Rea
+ }
+
+ func (st *statement) ExecuteUpdate(ctx context.Context) (int64, error) {
++	if st.authorizationProject != "" {
++		_, err := st.authorizationQuery(ctx)
++		return -1, err
++	}
+ 	if st.ingest.table != "" {
+ 		return st.executeIngest(ctx)
+ 	}
+@@ -335,19 +401,33 @@ func (st *statement) runSQL(execution *queryExecution, sql string) (*odps.SQLRes
+ 	if err := ctx.Err(); err != nil {
+ 		return nil, operationError("submit SQL", err, "")
+ 	}
+-	job, err := st.connection.service.SubmitSQL(ctx, odps.SQLRequest{
++	hints := execution.hints
++	retry := hints["dbt.retry"] == "true" && singleMerge(sql)
++	if _, set := hints["dbt.retry"]; set {
++		hints = maps.Clone(hints)
++		delete(hints, "dbt.retry")
++	}
++	request := odps.SQLRequest{
+ 		Statement: sql,
+-		Options:   options.SQLTaskOptions{Hints: execution.hints},
+-	})
+-	if err != nil {
+-		return nil, failedRunningQuery(ctx, job, "submit SQL", err)
++		Options:   options.SQLTaskOptions{Hints: hints, InstanceOption: st.connection.instanceOptions},
+ 	}
+-	execution.instanceID = job.Ref().InstanceID
+-	result, err := job.Wait(ctx)
+-	if err != nil {
+-		return nil, failedRunningQuery(ctx, job, "wait for SQL", err)
++	for attempt := 0; ; attempt++ {
++		job, err := st.connection.service.SubmitSQL(ctx, request)
++		if err != nil {
++			return nil, failedRunningQuery(ctx, job, "submit SQL", err)
++		}
++		execution.instanceID = job.Ref().InstanceID
++		result, err := job.Wait(ctx)
++		if err == nil {
++			return result, nil
++		}
++		if !retry || attempt >= 2 || !confirmedMergeConflict(ctx, job, err) {
++			return nil, failedRunningQuery(ctx, job, "wait for SQL", err)
++		}
++		if err := waitBeforeMergeRetry(ctx, attempt); err != nil {
++			return nil, operationError("back off after MERGE conflict", err, execution.instanceID)
++		}
+ 	}
+-	return result, nil
+ }
+
+ func failedRunningQuery(ctx context.Context, job *odps.SQLJob, stage string, err error) adbc.Error {
+diff --git a/adbc/driver/errors.go b/adbc/driver/errors.go
+index d321f5cde4b344aa3a6057361cc00e00ee6323d8..17a9cc954667bfb2e0da05f78d64669fdfba4697 100644
+--- a/adbc/driver/errors.go
++++ b/adbc/driver/errors.go
+@@ -49,6 +49,12 @@ func operationError(stage string, err error, instanceID string) adbc.Error {
+ 			if match := taskErrorCode.FindStringSubmatch(err.Error()); match != nil {
+ 				code := match[1]
+ 				addDetail(&result, "maxcompute.error_code", code)
++				// Some clients, including dbt, display only the ADBC message.
++				// Keep free-form SQL diagnostics out of this channel.
++				result.Msg += " (" + code + ")"
++				if safeDetail.MatchString(instanceID) {
++					result.Msg += " instance_id=" + instanceID
++				}
+ 				switch code {
+ 				case "ODPS-0130121", "ODPS-0130161", "ODPS-0130221":
+ 					result.Code = adbc.StatusInvalidArgument
+diff --git a/adbc/driver/external_catalog.go b/adbc/driver/external_catalog.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f735fd0b91deb9ffebf4d9c888aee87660ddff9
+--- /dev/null
++++ b/adbc/driver/external_catalog.go
+@@ -0,0 +1,189 @@
++// Licensed under the Apache License, Version 2.0.
++
++package driver
++
++import (
++	"context"
++	"encoding/csv"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"regexp"
++	"slices"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/aliyun/aliyun-odps-go-sdk/odps"
++	"github.com/aliyun/aliyun-odps-go-sdk/odps/datatype"
++	"github.com/aliyun/aliyun-odps-go-sdk/odps/options"
++	"github.com/aliyun/aliyun-odps-go-sdk/odps/restclient"
++	"github.com/aliyun/aliyun-odps-go-sdk/odps/tableschema"
++	"github.com/apache/arrow-adbc/go/adbc"
++)
++
++const externalMetadataTimeout = 30 * time.Second
++
++func (c *connection) externalCatalogBound(ctx context.Context, project string) (bool, error) {
++	if bound, ok := c.externalCatalogs.Load(project); ok {
++		return bound.(bool), nil
++	}
++	scoped, err := c.service.WithScope(odps.Scope{Project: project})
++	if err != nil {
++		return false, c.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "invalid MaxCompute project")
++	}
++	bound, err := scoped.IsExternalCatalogBound(ctx)
++	if err != nil {
++		// Native metadata access can be granted without access to the project document.
++		var response restclient.HttpError
++		if errors.As(err, &response) && (response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusNotFound) {
++			c.externalCatalogs.Store(project, false)
++			return false, nil
++		}
++		return false, operationError("read external catalog binding", err, "")
++	}
++	c.externalCatalogs.Store(project, bound)
++	return bound, nil
++}
++
++func (c *connection) externalCatalogSQL(ctx context.Context, project, schema, query, format string) (string, error) {
++	if schema == "" {
++		schema = "default"
++	}
++	scoped, err := c.service.WithScope(odps.Scope{Project: project, Schema: schema})
++	if err != nil {
++		return "", c.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "invalid external catalog scope")
++	}
++	ctx, cancel := context.WithTimeout(ctx, externalMetadataTimeout)
++	defer cancel()
++	job, err := scoped.SubmitSQL(ctx, odps.SQLRequest{
++		Statement: query,
++		Options: options.SQLTaskOptions{Hints: map[string]string{
++			"odps.namespace.schema":           "true",
++			"odps.sql.allow.namespace.schema": "true",
++			"odps.sql.select.output.format":   format,
++		}},
++	})
++	if err != nil {
++		return "", failedRunningQuery(ctx, job, "submit SQL", err)
++	}
++	result, err := job.Wait(ctx)
++	if err != nil {
++		return "", failedRunningQuery(ctx, job, "wait for SQL", err)
++	}
++	tasks, err := result.Inline(ctx)
++	if err != nil {
++		return "", operationError("read external catalog metadata", err, result.Ref().InstanceID)
++	}
++	for _, task := range tasks {
++		if task.Name == result.Ref().TaskName || len(tasks) == 1 {
++			return task.Content(), nil
++		}
++	}
++	return "", c.ErrorHelper.Errorf(adbc.StatusInvalidData, "missing external catalog task result")
++}
++
++func (c *connection) externalCatalogNames(ctx context.Context, project, schema, query, key string, pattern *regexp.Regexp) ([]string, error) {
++	output, err := c.externalCatalogSQL(ctx, project, schema, query, "csv")
++	if err != nil {
++		return nil, err
++	}
++	rows, err := csv.NewReader(strings.NewReader(output)).ReadAll()
++	if err != nil || len(rows) == 0 {
++		return nil, c.ErrorHelper.Errorf(adbc.StatusInvalidData, "invalid external catalog name list")
++	}
++	column := slices.Index(rows[0], key)
++	if column < 0 {
++		return nil, c.ErrorHelper.Errorf(adbc.StatusInvalidData, "missing external catalog name column")
++	}
++	names := make([]string, 0, len(rows)-1)
++	for _, row := range rows[1:] {
++		if row[column] != "" && matchesPattern(pattern, row[column]) {
++			names = append(names, row[column])
++		}
++	}
++	return names, nil
++}
++
++func (c *connection) tableMetadata(ctx context.Context, ref odps.TableRef) (odps.TableMetadata, error) {
++	external, err := c.externalCatalogBound(ctx, ref.Project)
++	if err != nil {
++		return odps.TableMetadata{}, err
++	}
++	if !external {
++		table, err := c.service.Tables().Get(ctx, ref)
++		if err != nil {
++			return odps.TableMetadata{}, operationError("load table schema", err, "")
++		}
++		return table, nil
++	}
++	query := "DESC EXTENDED " + quoteExternalIdentifier(ref.Name) + ";"
++	output, err := c.externalCatalogSQL(ctx, ref.Project, ref.Schema, query, "json")
++	if err != nil {
++		var failure adbc.Error
++		if errors.As(err, &failure) {
++			for _, detail := range failure.Details {
++				if code, ok := detail.(*adbc.TextErrorDetail); ok && code.Name == "maxcompute.error_code" && code.Detail == "ODPS-0130131" {
++					return odps.TableMetadata{}, c.ErrorHelper.Errorf(adbc.StatusNotFound, "external catalog table was not found")
++				}
++			}
++		}
++		return odps.TableMetadata{}, err
++	}
++	var description struct {
++		Columns    []json.RawMessage `json:"NativeColumns"`
++		Partitions []json.RawMessage `json:"PartitionColumns"`
++	}
++	if err := json.Unmarshal([]byte(output), &description); err != nil || description.Columns == nil && description.Partitions == nil {
++		return odps.TableMetadata{}, c.ErrorHelper.Errorf(adbc.StatusInvalidData, "invalid external catalog table description")
++	}
++	columns, err := parseExternalColumns(description.Columns)
++	if err != nil {
++		return odps.TableMetadata{}, c.ErrorHelper.Errorf(adbc.StatusInvalidData, "invalid external catalog data columns")
++	}
++	partitions, err := parseExternalColumns(description.Partitions)
++	if err != nil {
++		return odps.TableMetadata{}, c.ErrorHelper.Errorf(adbc.StatusInvalidData, "invalid external catalog partition columns")
++	}
++	return odps.TableMetadata{
++		TableSummary: odps.TableSummary{Ref: ref, Type: odps.ExternalTable},
++		Schema:       tableschema.TableSchema{Columns: columns, PartitionColumns: partitions},
++	}, nil
++}
++
++func parseExternalColumns(entries []json.RawMessage) ([]tableschema.Column, error) {
++	columns := make([]tableschema.Column, 0, len(entries))
++	for _, entry := range entries {
++		var raw struct {
++			Name, Type, Comment string
++			Nullable            json.RawMessage
++		}
++		if err := json.Unmarshal(entry, &raw); err != nil {
++			return nil, err
++		}
++		if raw.Name == "" {
++			return nil, errors.New("missing external column name")
++		}
++		nullable := true
++		if value := raw.Nullable; len(value) != 0 && string(value) != "null" {
++			var err error
++			nullable, err = strconv.ParseBool(strings.Trim(string(value), "\""))
++			if err != nil {
++				return nil, err
++			}
++		}
++		columnType, err := datatype.ParseDataType(raw.Type)
++		if err != nil {
++			return nil, err
++		}
++		columns = append(columns, tableschema.Column{
++			Name: raw.Name, Type: columnType, Comment: raw.Comment, NotNull: !nullable,
++		})
++	}
++	return columns, nil
++}
++
++func quoteExternalIdentifier(name string) string {
++	const quote = "`"
++	return quote + strings.ReplaceAll(name, quote, quote+quote) + quote
++}
+diff --git a/adbc/driver/merge_retry.go b/adbc/driver/merge_retry.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..824867aa1cdf233b9e98304542753b8f0d67e95a
+--- /dev/null
++++ b/adbc/driver/merge_retry.go
+@@ -0,0 +1,55 @@
++// Licensed under the Apache License, Version 2.0.
++
++package driver
++
++import (
++	"context"
++	"errors"
++	"math/rand/v2"
++	"regexp"
++	"strings"
++	"time"
++
++	"github.com/aliyun/aliyun-odps-go-sdk/internal/sqltext"
++	"github.com/aliyun/aliyun-odps-go-sdk/odps"
++	"github.com/aliyun/aliyun-odps-go-sdk/odps/common"
++	"github.com/aliyun/aliyun-odps-go-sdk/odps/restclient"
++)
++
++var (
++	mergeStart       = regexp.MustCompile(`(?is)^\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*merge\s+into\s`)
++	transactionAbort = regexp.MustCompile(`\bODPS-0429311:\s*Transaction aborted\b`)
++)
++
++func singleMerge(sql string) bool {
++	body, err := sqltext.SingleStatement(sql)
++	return err == nil && mergeStart.MatchString(body)
++}
++
++func isMergeConflict(err error) bool {
++	var result *odps.SQLJobError
++	if !errors.As(err, &result) || result.Job.MaxQA || result.Job.InstanceID == "" {
++		return false
++	}
++	var response restclient.HttpError
++	if errors.As(result.Err, &response) {
++		return false
++	}
++	detail := result.Err.Error()
++	match := taskErrorCode.FindStringSubmatch(detail)
++	return len(match) != 0 && strings.Contains(detail, "BeginTs is less than lastCommitTs") &&
++		(match[1] == "ODPS-0429311" || (match[1] == "ODPS-0110061" && transactionAbort.MatchString(detail)))
++}
++
++func confirmedMergeConflict(ctx context.Context, job *odps.SQLJob, err error) bool {
++	if ctx.Err() != nil || !isMergeConflict(err) {
++		return false
++	}
++	status, err := job.Status(ctx)
++	return err == nil && status == odps.InstanceTerminated
++}
++
++func waitBeforeMergeRetry(ctx context.Context, attempt int) error {
++	minDelay := (15 * time.Second) << attempt
++	return common.SleepContext(ctx, minDelay+time.Duration(rand.Int64N(int64(minDelay))))
++}
+diff --git a/adbc/driver/merge_retry_test.go b/adbc/driver/merge_retry_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..4def90117df7344e42239a73cf98fd07d1ee853f
+--- /dev/null
++++ b/adbc/driver/merge_retry_test.go
+@@ -0,0 +1,42 @@
++// Licensed under the Apache License, Version 2.0.
++
++package driver
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/aliyun/aliyun-odps-go-sdk/odps"
++)
++
++func TestMergeRetryRequiresTransactionAbortReceipt(t *testing.T) {
++	const conflict = "ODPS-0429311: Transaction aborted. BeginTs is less than lastCommitTs"
++	ref := odps.SQLJobRef{InstanceID: "failed-instance"}
++	for _, test := range []struct {
++		err  error
++		want bool
++	}{
++		{&odps.SQLJobError{Job: ref, Err: errors.New(conflict)}, true},
++		{&odps.SQLJobError{Job: ref, Err: errors.New("FAILED: ODPS-0110061: " + conflict)}, true},
++		{&odps.SQLJobError{Job: ref, Err: context.DeadlineExceeded}, false},
++		{&odps.SQLJobError{Job: ref, Err: errors.New("ODPS-0110061: BeginTs is less than lastCommitTs")}, false},
++		{&odps.SQLJobError{Err: errors.New(conflict)}, false},
++		{&odps.SQLJobError{Job: odps.SQLJobRef{InstanceID: "maxqa", MaxQA: true}, Err: errors.New(conflict)}, false},
++	} {
++		if got := isMergeConflict(test.err); got != test.want {
++			t.Errorf("isMergeConflict(%v) = %v, want %v", test.err, got, test.want)
++		}
++	}
++}
++
++func TestMergeRetryRejectsMultipleStatements(t *testing.T) {
++	if !singleMerge("/* dbt query comment */ MERGE INTO target ... 'a;b';") {
++		t.Fatal("single commented MERGE should qualify")
++	}
++	for _, sql := range []string{"MERGE INTO target ...; DELETE FROM source;", "INSERT INTO target ...;"} {
++		if singleMerge(sql) {
++			t.Errorf("unsafe SQL qualified for retry: %s", sql)
++		}
++	}
++}
+diff --git a/adbc/driver/metadata.go b/adbc/driver/metadata.go
+index c60df10a3a40532b6474959f8db6cd92aaaebfce..bddbf47236ee9c2a85d63ba441c9b56f2f704ffc 100644
+--- a/adbc/driver/metadata.go
++++ b/adbc/driver/metadata.go
+@@ -8,7 +8,9 @@ import (
+ 	"net/http"
+ 	"regexp"
+ 	"slices"
++	"strconv"
+ 	"strings"
++	"time"
+
+ 	"github.com/adbc-drivers/driverbase-go/driverbase"
+ 	"github.com/aliyun/aliyun-odps-go-sdk/odps"
+@@ -28,26 +30,59 @@ func (c *connection) ListTableTypes(context.Context) ([]string, error) {
+ 	}, nil
+ }
+
+-func (c *connection) GetCatalogs(_ context.Context, filter *string) ([]string, error) {
+-	pattern, err := driverbase.PatternToRegexp(filter)
+-	if err != nil {
+-		return nil, c.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "invalid catalog search pattern")
+-	}
++var projectIdentifier = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
++
++func (c *connection) GetCatalogs(ctx context.Context, filter *string) ([]string, error) {
+ 	project := c.service.Scope().Project
+-	if matchesPattern(pattern, project) {
++	if filter == nil || strings.EqualFold(project, *filter) {
+ 		return []string{project}, nil
+ 	}
++	// dbt passes a literal database name even when it contains SQL wildcards.
++	if !c.exactCatalog {
++		pattern, err := driverbase.PatternToRegexp(filter)
++		if err != nil {
++			return nil, c.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "invalid catalog search pattern")
++		}
++		if matchesPattern(pattern, project) {
++			return []string{project}, nil
++		}
++	}
++	if projectIdentifier.MatchString(*filter) {
++		scoped, err := c.service.WithScope(odps.Scope{Project: *filter})
++		if err != nil {
++			return nil, c.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "invalid MaxCompute project")
++		}
++		if err := scoped.Ping(ctx); err != nil {
++			failure := operationError("load requested project", err, "")
++			if failure.Code == adbc.StatusNotFound {
++				return nil, nil
++			}
++			return nil, failure
++		}
++		return []string{*filter}, nil
++	}
+ 	return nil, nil
+ }
+
+-func (c *connection) GetDBSchemasForCatalog(ctx context.Context, _ string, filter *string) ([]string, error) {
++func (c *connection) GetDBSchemasForCatalog(ctx context.Context, catalog string, filter *string) ([]string, error) {
+ 	pattern, err := driverbase.PatternToRegexp(filter)
+ 	if err != nil {
+ 		return nil, c.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "invalid schema search pattern")
+ 	}
+-	scope := c.service.Scope()
++	service, err := c.service.WithScope(odps.Scope{Project: catalog})
++	if err != nil {
++		return nil, c.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "invalid MaxCompute project")
++	}
++	scope := service.Scope()
++	external, err := c.externalCatalogBound(ctx, catalog)
++	if err != nil {
++		return nil, err
++	}
++	if external {
++		return c.externalCatalogNames(ctx, catalog, "default", "SHOW SCHEMAS;", "schema_name", pattern)
++	}
+ 	var schemas []string
+-	for schema, err := range c.service.Schemas().List(ctx, odps.SchemaListOptions{}) {
++	for schema, err := range service.Schemas().List(ctx, odps.SchemaListOptions{}) {
+ 		if err != nil {
+ 			if scope.Schema == "" && schemaNotEnabled(err, scope.Project) {
+ 				if matchesPattern(pattern, "") {
+@@ -84,9 +119,9 @@ func (c *connection) GetTablesForDBSchema(ctx context.Context, catalog, schema s
+ 	for _, table := range matches {
+ 		info := driverbase.TableInfo{TableName: table.Ref.Name, TableType: table.Type.String()}
+ 		if includeColumns {
+-			metadata, err := c.service.Tables().Get(ctx, table.Ref)
++			metadata, err := c.tableMetadata(ctx, table.Ref)
+ 			if err != nil {
+-				return nil, operationError("load table columns", err, "")
++				return nil, err
+ 			}
+ 			info.TableColumns = describeColumns(metadata.Schema, columnPattern)
+ 		}
+@@ -104,6 +139,23 @@ func (c *connection) listTables(ctx context.Context, catalog, schema string, fil
+ 	if err != nil {
+ 		return nil, c.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "invalid MaxCompute scope")
+ 	}
++	external, err := c.externalCatalogBound(ctx, catalog)
++	if err != nil {
++		return nil, err
++	}
++	if external {
++		names, err := c.externalCatalogNames(ctx, catalog, schema, "SHOW TABLES;", "table_name", pattern)
++		if err != nil {
++			return nil, err
++		}
++		tables := make([]odps.TableSummary, 0, len(names))
++		for _, name := range names {
++			tables = append(tables, odps.TableSummary{
++				Ref: odps.TableRef{Project: catalog, Schema: schema, Name: name}, Type: odps.ExternalTable,
++			})
++		}
++		return tables, nil
++	}
+ 	var matches []odps.TableSummary
+ 	options := odps.TableListOptions{Extended: true}
+ 	if filter != nil {
+@@ -159,8 +211,8 @@ func matchesPattern(pattern *regexp.Regexp, name string) bool {
+
+ func (c *connection) GetTableSchema(ctx context.Context, catalog, dbSchema *string, tableName string) (*arrow.Schema, error) {
+ 	project := c.service.Scope().Project
+-	if catalog != nil && !strings.EqualFold(*catalog, project) {
+-		return nil, c.ErrorHelper.Errorf(adbc.StatusNotFound, "catalog is outside the connected project")
++	if catalog != nil && *catalog != "" {
++		project = *catalog
+ 	}
+ 	if tableName == "" || tableName == "." || tableName == ".." || strings.ContainsAny(tableName, "/\\") {
+ 		return nil, c.ErrorHelper.Errorf(adbc.StatusInvalidArgument, "a valid table name is required")
+@@ -169,9 +221,9 @@ func (c *connection) GetTableSchema(ctx context.Context, catalog, dbSchema *stri
+ 	if dbSchema != nil {
+ 		schemaName = *dbSchema
+ 	}
+-	table, err := c.service.Tables().Get(ctx, odps.TableRef{Project: project, Schema: schemaName, Name: tableName})
++	table, err := c.tableMetadata(ctx, odps.TableRef{Project: project, Schema: schemaName, Name: tableName})
+ 	if err != nil {
+-		return nil, operationError("load table schema", err, "")
++		return nil, err
+ 	}
+ 	schema := table.Schema
+ 	schema.Columns = slices.Concat(schema.Columns, schema.PartitionColumns)
+@@ -179,5 +231,44 @@ func (c *connection) GetTableSchema(ctx context.Context, catalog, dbSchema *stri
+ 	if err != nil {
+ 		return nil, c.ErrorHelper.Errorf(adbc.StatusNotImplemented, "table contains a type without an Arrow mapping")
+ 	}
+-	return arrowSchema, nil
++	metadata := map[string]string{
++		"maxcompute.table_type":      table.Type.String(),
++		"maxcompute.table_comment":   table.Comment,
++		"maxcompute.table_lifecycle": strconv.Itoa(schema.Lifecycle),
++		"maxcompute.table_owner":     table.Owner,
++	}
++	if table.RecordCount != nil {
++		metadata["maxcompute.record_count"] = strconv.FormatInt(*table.RecordCount, 10)
++	}
++	if schema.Reserved != "" || schema.Transactional {
++		metadata["maxcompute.transactional"] = strconv.FormatBool(schema.Transactional)
++		metadata["maxcompute.primary_key_count"] = strconv.Itoa(len(schema.PrimaryKeys))
++	}
++	if table.Type == odps.MaterializedView {
++		metadata["maxcompute.mv_rewrite_enabled"] = strconv.FormatBool(schema.IsMaterializedViewRewriteEnabled)
++	}
++	if modified := time.Time(schema.LastModifiedTime); !modified.IsZero() {
++		metadata["maxcompute.last_modified_unix"] = strconv.FormatInt(modified.Unix(), 10)
++	}
++	fields := arrowSchema.Fields()
++	for i, column := range schema.Columns {
++		field := &fields[i]
++		info := field.Metadata.ToMap()
++		info["type_text"] = column.Type.Name()
++		if column.Comment != "" {
++			info["comment"] = column.Comment
++		}
++		if i >= len(fields)-len(schema.PartitionColumns) {
++			info["maxcompute.partition"] = "true"
++		}
++		if slices.ContainsFunc(schema.PrimaryKeys, func(key string) bool { return strings.EqualFold(key, column.Name) }) {
++			info["maxcompute.primary_key"] = "true"
++		}
++		if column.GenerateExpression != nil {
++			info["maxcompute.auto_partition"] = "true"
++		}
++		field.Metadata = arrow.MetadataFrom(info)
++	}
++	arrowMetadata := arrow.MetadataFrom(metadata)
++	return arrow.NewSchema(fields, &arrowMetadata), nil
+ }
+diff --git a/adbc/driver/options.go b/adbc/driver/options.go
+index 5cae5000745d02f3da4644879b5c43ccbfd74db8..34250e71189f5f95fac01203914b33e44202a1ca 100644
+--- a/adbc/driver/options.go
++++ b/adbc/driver/options.go
+@@ -246,6 +246,10 @@ func (st *statement) GetOption(ctx context.Context, key string) (string, error)
+ }
+
+ func (st *statement) SetOption(ctx context.Context, key, value string) error {
++	if key == authorizationProjectOption {
++		st.authorizationProject = value
++		return nil
++	}
+ 	if handled, err := st.options.setString(key, value); handled {
+ 		return err
+ 	}
+diff --git a/adbc/driver/schema.go b/adbc/driver/schema.go
+index 7e889ae49d4eaf4a76a557c0ebeb81625379e8fb..19aad2358b1acf765b97992d48e1849742d4e563 100644
+--- a/adbc/driver/schema.go
++++ b/adbc/driver/schema.go
+@@ -70,5 +70,12 @@ func explainSchema(tasks []odps.TaskResult, ref odps.SQLJobRef) (*arrow.Schema,
+ 	if err != nil {
+ 		return nil, fail(adbc.StatusNotImplemented, "MaxCompute: EXPLAIN OUTPUT contains a type without an Arrow mapping")
+ 	}
+-	return schema, nil
++	fields := schema.Fields()
++	for i, col := range output.Columns {
++		info := fields[i].Metadata.ToMap()
++		info["type_text"] = col.Type
++		fields[i].Metadata = arrow.MetadataFrom(info)
++	}
++	metadata := schema.Metadata()
++	return arrow.NewSchema(fields, &metadata), nil
+ }
+diff --git a/adbc/tests/conftest.py b/adbc/tests/conftest.py
+index 05418e94aebf2d90bdd0f44be95f0650076b2be3..e44dac4f1ce2cccf7260f746f00528b0dc769e6b 100644
+--- a/adbc/tests/conftest.py
++++ b/adbc/tests/conftest.py
+@@ -35,6 +35,7 @@ def query_events():
+         finished=threading.Event(),
+         terminated=threading.Event(),
+         submissions=[],
++        external_reads=[],
+         row_count=0,
+         partition_reads=[],
+         sql_requests=0,
+@@ -82,6 +83,25 @@ def maxcompute(tls_context, request, query_events):
+         def do_GET(self):
+             request = urlsplit(self.path)
+             params = parse_qs(request.query, keep_blank_values=True)
++            if "cross_project" in modes and request.path.startswith("/api/projects/other_fixture"):
++                if request.path == "/api/projects/other_fixture":
++                    self.reply(b"<Project><Name>other_fixture</Name></Project>")
++                    return
++                request = request._replace(path=request.path.replace("/other_fixture/", "/adbc_fixture/", 1))
++            if "external_catalog" in modes and request.path == "/api/projects/adbc_fixture":
++                self.reply(
++                    b"<Project><Name>adbc_fixture</Name><Properties><Property>"
++                    b"<Name>external_project_properties</Name>"
++                    b'<Value>{"isExternalCatalogBound":true}</Value>'
++                    b"</Property></Properties></Project>"
++                )
++                return
++            if "external_catalog" in modes and request.path.startswith("/api/projects/adbcxfixture"):
++                # A native project with a colliding name and its own managed orders table.
++                if request.path == "/api/projects/adbcxfixture":
++                    self.reply(b"<Project><Name>adbcxfixture</Name></Project>")
++                    return
++                request = request._replace(path=request.path.replace("/adbcxfixture/", "/adbc_fixture/", 1))
+             if request.path == "/api/storage/v3" and "partitioned" in modes:
+                 if (
+                     params.get("Action") != ["InstanceGetReadSession"]
+@@ -190,6 +210,22 @@ def maxcompute(tls_context, request, query_events):
+                     )
+                     if running:
+                         query_events.polling.set()
++                elif "result" in params and "external_catalog" in modes:
++                    sql = query_events.submissions[-1]
++                    results = {
++                        "SHOW SCHEMAS;": "schema_name\nanalytics\n",
++                        "SHOW TABLES;": "table_name\norders\n",
++                    }
++                    result = ET.Element("Instance")
++                    task = ET.SubElement(ET.SubElement(result, "Tasks"), "Task")
++                    ET.SubElement(task, "Name").text = "AnonymousSQLTask"
++                    ET.SubElement(task, "Status").text = "SUCCESS"
++                    id_type = "INVALID" if "bad_dlf_type" in modes else "BIGINT"
++                    ET.SubElement(task, "Result").text = results.get(sql) or json.dumps(
++                        {"NativeColumns": [{"Name": "id", "Type": id_type, "Nullable": False}],
++                         "PartitionColumns": [{"Name": "ds", "Type": "STRING"}]}
++                    )
++                    self.reply(ET.tostring(result))
+                 elif "result" in params and "invalid_sql" in modes:
+                     self.reply(
+                         b"<Instance><Tasks><Task><Name>AnonymousSQLTask</Name><Status>FAILED</Status>"
+@@ -224,13 +260,55 @@ def maxcompute(tls_context, request, query_events):
+             if self.headers.get("authorization-sts-token") != token:
+                 self.reply(b"fixture authentication does not match the process credentials", status=401)
+                 return
++            if "authorization" in modes and request.path == "/api/projects/other_fixture/authorization":
++                auth = ET.fromstring(body)
++                auth_query = auth.findtext("./Query", "").strip().rstrip(";").strip()
++                if auth_query != "show grants on table analytics.orders":
++                    self.reply(b'{"Code":"UnexpectedAuthorizationSQL","Message":"Unexpected authorization SQL"}', status=400)
++                    return
++                result = ET.Element("Authorization")
++                ET.SubElement(result, "Result").text = json.dumps({
++                    "ACL": {"": [{"Action": ["Select"], "Principal": ["user/analyst(ALIPAY)"]}]},
++                })
++                self.reply(ET.tostring(result))
++                return
++            if "external_read" in modes and request.path == "/api/projects/adbcxfixture/instances":
++                submitted = ET.fromstring(body).findtext(".//Query", "").strip()
++                # dbt may prepend its standard JSON query comment.
++                if submitted.startswith("/*"):
++                    submitted = submitted.partition("*/")[2].strip()
++                normalized = " ".join(submitted.removesuffix(";").replace("`", "").split())
++                query_events.external_reads.append(normalized)
++                if normalized != query or not submitted.endswith(";"):
++                    self.reply(b"unexpected external read", status=400)
++                    return
++                self.reply(status=201, headers={"Location": request.path + "/fixture-instance"})
++                return
+             if request.path == self.instances:
+                 query_events.sql_requests += 1
+                 task = ET.fromstring(body)
+                 submitted = task.findtext(".//Query", "").strip()
++                if "invalid_sql" in modes and submitted.startswith("/*"):
++                    submitted = submitted.partition("*/")[2].strip()
+                 if not submitted.endswith(";"):
+                     self.reply(b'{"Code":"InvalidParameter","Message":"Query must end with a semicolon"}', status=400)
+                     return
++                if "external_catalog" in modes and submitted in (
++                    "SHOW SCHEMAS;", "SHOW TABLES;", "DESC EXTENDED `orders`;",
++                ):
++                    hints = json.loads(task.findtext(".//Property[Name='settings']/Value", "{}"))
++                    expected_format = "json" if submitted.startswith("DESC") else "csv"
++                    expected_schema = "default" if submitted == "SHOW SCHEMAS;" else "analytics"
++                    if (
++                        hints.get("odps.namespace.schema") != "true"
++                        or hints.get("odps.sql.select.output.format") != expected_format
++                        or hints.get("odps.default.schema") != expected_schema
++                    ):
++                        self.reply(b"fixture requires external catalog settings", status=400)
++                        return
++                    query_events.submissions.append(submitted)
++                    self.reply(b"", status=201, headers={"Location": self.instances + "/fixture-instance"})
++                    return
+                 if submitted[:-1].rstrip() == query:
+                     query_events.submissions.append(submitted)
+                     if "no_receipt" in modes:
+diff --git a/adbc/tests/test_metadata.py b/adbc/tests/test_metadata.py
+index bf1bef3936897d099b165422ad690cae7e88bb91..37580dca2392c8a763e64bb83de8a94f6d70198d 100644
+--- a/adbc/tests/test_metadata.py
++++ b/adbc/tests/test_metadata.py
+@@ -30,6 +30,51 @@ def test_table_types_report_maxcompute_objects(driver_path, maxcompute):
+         }
+
+
++@pytest.mark.parametrize("maxcompute", [("SELECT 0", [], "cross_project")], indirect=True)
++def test_catalog_filter_reads_an_explicit_other_project(driver_path, maxcompute):
++    with dbapi.connect(driver=driver_path, db_kwargs=maxcompute, autocommit=True) as conn:
++        with conn.adbc_get_objects(
++            depth="tables", catalog_filter="other_fixture",
++            db_schema_filter="analytics", table_name_filter="sales",
++        ) as reader:
++            catalogs = reader.read_all().to_pylist()
++        assert catalogs[0]["catalog_name"] == "other_fixture"
++        assert catalogs[0]["catalog_db_schemas"][0]["db_schema_tables"][0]["table_name"] == "sales"
++        schema = conn.adbc_get_table_schema(
++            "sales", catalog_filter="other_fixture", db_schema_filter="analytics"
++        )
++        assert schema.names == ["id", "amount", "ds"]
++
++
++@pytest.mark.parametrize("maxcompute", [("SELECT 0", [], "external_catalog")], indirect=True)
++def test_dlf_external_project_discovers_tables_and_partition_columns(driver_path, maxcompute):
++    with dbapi.connect(driver=driver_path, db_kwargs=maxcompute, autocommit=True) as conn:
++        with conn.adbc_get_objects(depth="tables", db_schema_filter="analytics") as reader:
++            schemas = reader.read_all().to_pylist()[0]["catalog_db_schemas"]
++        assert schemas == [{
++            "db_schema_name": "analytics",
++            "db_schema_tables": [{
++                "table_name": "orders", "table_type": "EXTERNAL_TABLE",
++                "table_columns": None, "table_constraints": None,
++            }],
++        }]
++        info = conn.adbc_get_table_schema("orders", db_schema_filter="analytics")
++        assert info.names == ["id", "ds"]
++        assert not info.field("id").nullable
++        assert info.field("ds").metadata[b"maxcompute.partition"] == b"true"
++
++
++@pytest.mark.parametrize("maxcompute", [("SELECT 0", [], "authorization")], indirect=True)
++def test_read_grants_uses_the_target_project_authorization_api(driver_path, maxcompute):
++    with dbapi.connect(driver=driver_path, db_kwargs=maxcompute, autocommit=True) as conn:
++        with conn.cursor() as cursor:
++            cursor.adbc_statement.set_options(**{"maxcompute.authorization_project": "other_fixture"})
++            cursor.execute("/* dbt query comment */ show grants on table analytics.orders")
++            assert cursor.fetch_arrow_table().to_pylist() == [
++                {"grantee": "analyst", "privilege_type": "select"},
++            ]
++
++
+ def test_catalog_and_schema_patterns_include_later_pages(driver_path, maxcompute):
+     with dbapi.connect(driver=driver_path, db_kwargs=maxcompute, autocommit=True) as conn:
+         with conn.adbc_get_objects(
+@@ -131,3 +176,47 @@ def test_statistics_distinguish_missing_and_zero_row_counts(driver_path, maxcomp
+     assert [row["statistic_value"] for row in schema["db_schema_statistics"]] == expected
+     assert names.schema.names == ["statistic_name", "statistic_key"]
+     assert names.num_rows == 0
++
++
++@pytest.mark.parametrize("maxcompute", [("SELECT 0", [], "external_catalog")], indirect=True)
++def test_exact_catalog_routes_cross_project_dlf_despite_underscore(driver_path, maxcompute, query_events):
++    # The connected project also matches the SQL pattern for the external project.
++    options = {**maxcompute, "maxcompute.project": "adbcxfixture"}
++    with dbapi.connect(driver=driver_path, db_kwargs=options, autocommit=True) as conn:
++        with conn.adbc_get_objects(depth="catalogs", catalog_filter="adbc_fixture") as reader:
++            assert reader.read_all().column("catalog_name").to_pylist() == ["adbcxfixture"]
++
++    options["maxcompute.exact_catalog"] = "true"
++    with dbapi.connect(driver=driver_path, db_kwargs=options, autocommit=True) as conn:
++        with conn.adbc_get_objects(
++            depth="columns", catalog_filter="adbc_fixture", db_schema_filter="analytics",
++            table_name_filter="orders",
++        ) as reader:
++            catalog, = reader.read_all().to_pylist()
++        assert catalog["catalog_name"] == "adbc_fixture"
++        schema, = catalog["catalog_db_schemas"]
++        assert schema["db_schema_name"] == "analytics"
++        table, = schema["db_schema_tables"]
++        assert (table["table_name"], table["table_type"]) == ("orders", "EXTERNAL_TABLE")
++        assert [(c["column_name"], c["xdbc_is_nullable"]) for c in table["table_columns"]] == [
++            ("id", "NO"), ("ds", "YES")
++        ]
++        info = conn.adbc_get_table_schema("orders", catalog_filter="adbc_fixture", db_schema_filter="analytics")
++        assert info.metadata[b"maxcompute.table_type"] == b"EXTERNAL_TABLE"
++        assert info.field("ds").metadata[b"maxcompute.partition"] == b"true"
++    assert query_events.submissions == [
++        "SHOW SCHEMAS;", "SHOW TABLES;", "DESC EXTENDED `orders`;", "DESC EXTENDED `orders`;",
++    ]
++
++
++def test_invalid_exact_catalog_setting_is_rejected(driver_path, maxcompute):
++    options = {**maxcompute, "maxcompute.exact_catalog": "sometimes"}
++    with pytest.raises(dbapi.Error, match="maxcompute.exact_catalog must be a boolean"):
++        dbapi.connect(driver=driver_path, db_kwargs=options, autocommit=True)
++
++
++@pytest.mark.parametrize("maxcompute", [("SELECT 0", [], "external_catalog", "bad_dlf_type")], indirect=True)
++def test_bad_dlf_column_type_fails_instead_of_returning_empty_schema(driver_path, maxcompute):
++    with dbapi.connect(driver=driver_path, db_kwargs=maxcompute, autocommit=True) as conn:
++        with pytest.raises(dbapi.Error, match="invalid external catalog data columns"):
++            conn.adbc_get_table_schema("orders", db_schema_filter="analytics")
+diff --git a/adbc/tests/test_options.py b/adbc/tests/test_options.py
+index 476170d3c9709d4ddc576828416a9e65b1772e41..ba2a304ba335d3c11ab9c826594a4b1da14658ac 100644
+--- a/adbc/tests/test_options.py
++++ b/adbc/tests/test_options.py
+@@ -1,9 +1,30 @@
+ import json
++import os
++import subprocess
++import sys
+
+ import adbc_driver_manager as adbc
+ import pytest
+
+
++def test_database_opens_with_explicit_credentials(driver_path, maxcompute):
++    env = {key: value for key, value in os.environ.items() if not key.startswith("ALIBABA_CLOUD_")}
++    result = subprocess.run(
++        [sys.executable, "-c", """
++import json
++import sys
++import adbc_driver_manager as adbc
++
++with adbc.AdbcDatabase(driver=sys.argv[1], **json.loads(sys.argv[2]),
++                       username="fixture-ak", password="fixture-sk") as database:
++    with adbc.AdbcConnection(database) as connection:
++        assert connection.get_option("adbc.connection.catalog") == "adbc_fixture"
++""", driver_path, json.dumps(maxcompute)],
++        capture_output=True, env=env, text=True, timeout=10,
++    )
++    assert result.returncode == 0, result.stderr
++
++
+ def test_database_gets_configured_strings(driver_path, maxcompute):
+     with adbc.AdbcDatabase(
+         driver=driver_path, **maxcompute, **{"maxcompute.query_timeout": "750ms"}
+diff --git a/adbc/tests/test_query.py b/adbc/tests/test_query.py
+index 09ec3ccb910bc085204dfb87661c88ce9e88160e..c27cd11749fcfa3c855405f2b722212775a6b5e0 100644
+--- a/adbc/tests/test_query.py
++++ b/adbc/tests/test_query.py
+@@ -170,6 +170,8 @@ def test_sql_parse_error_exposes_service_code_without_sql_text(driver_path, maxc
+                 cursor.execute("SELECT (")
+     assert error.value.status_code == AdbcStatusCode.INVALID_ARGUMENT
+     assert "fixture-private-sql" not in str(error.value)
++    assert "ODPS-0130161" in str(error.value)
++    assert "instance_id=fixture-instance" in str(error.value)
+     assert dict(error.value.details) == {
+         b"maxcompute.instance_id": b"fixture-instance",
+         b"maxcompute.error_code": b"ODPS-0130161",
+diff --git a/odps/catalog.go b/odps/catalog.go
+index 6c802ecc22346e41a2f180b754481da1e3c39129..7ff01a5c518a375340d6f063377bad1d820a7766 100644
+--- a/odps/catalog.go
++++ b/odps/catalog.go
+@@ -10,6 +10,7 @@ import (
+ 	"iter"
+ 	"net/url"
+ 	"strconv"
++	"strings"
+ 	"time"
+
+ 	"github.com/aliyun/aliyun-odps-go-sdk/odps/common"
+@@ -29,6 +30,31 @@ type Page[T any] struct {
+ 	NextPageToken string
+ }
+
++// IsExternalCatalogBound reports whether the scope maps to an external data catalog.
++func (c *Client) IsExternalCatalogBound(ctx context.Context) (bool, error) {
++	project := c.service.DefaultProject()
++	if err := project.LoadContext(ctx); err != nil {
++		return false, err
++	}
++	if value := project.model.ExternalCatalogBound; value != "" {
++		return strconv.ParseBool(value)
++	}
++	raw := project.PropertiesHasBeSet().Get("external_project_properties")
++	if raw == "" {
++		return false, nil
++	}
++	var properties struct {
++		Bound json.RawMessage `json:"isExternalCatalogBound"`
++	}
++	if err := json.Unmarshal([]byte(raw), &properties); err != nil {
++		return false, fmt.Errorf("decode external project properties: %w", err)
++	}
++	if len(properties.Bound) == 0 || string(properties.Bound) == "null" {
++		return false, nil
++	}
++	return strconv.ParseBool(strings.Trim(string(properties.Bound), "\""))
++}
++
+ func pageQuery(page PageOptions, namePrefix, owner string) (url.Values, error) {
+ 	if page.PageSize < 0 {
+ 		return nil, fmt.Errorf("page size must be non-negative")
+diff --git a/odps/project.go b/odps/project.go
+index 434f7642161a627b4b063027dce9615c806b9835..00afe8e24ea45e1e5a87d5ca05d4857c0ca8bfff 100644
+--- a/odps/project.go
++++ b/odps/project.go
+@@ -68,18 +68,19 @@ func (p *Project) OdpsIns() *Odps {
+ }
+
+ type projectModel struct {
+-	XMLName            xml.Name          `xml:"Project"`
+-	Name               string            `xml:"Name"`
+-	Type               string            `xml:"Type"`
+-	Comment            string            `xml:"Comment"`
+-	Status             ProjectStatus     `xml:"State"`
+-	ProjectGroupName   string            `xml:"ProjectGroupName"`
+-	Properties         []common.Property `xml:"Properties>Property"`
+-	DefaultCluster     string            `xml:"DefaultCluster"`
+-	Clusters           []Cluster         `xml:"Clusters"`
+-	ExtendedProperties []common.Property `xml:"ExtendedProperties>Property"`
+-	TenantId           string            `xml:"TenantId"`
+-	RegionId           string            `xml:"Region"`
++	XMLName              xml.Name          `xml:"Project"`
++	Name                 string            `xml:"Name"`
++	Type                 string            `xml:"Type"`
++	Comment              string            `xml:"Comment"`
++	Status               ProjectStatus     `xml:"State"`
++	ProjectGroupName     string            `xml:"ProjectGroupName"`
++	Properties           []common.Property `xml:"Properties>Property"`
++	DefaultCluster       string            `xml:"DefaultCluster"`
++	Clusters             []Cluster         `xml:"Clusters"`
++	ExtendedProperties   []common.Property `xml:"ExtendedProperties>Property"`
++	TenantId             string            `xml:"TenantId"`
++	RegionId             string            `xml:"Region"`
++	ExternalCatalogBound string            `xml:"IsExternalCatalogBound"`
+ 	// 这三个字段在/projects中和/projects/<ProjectName>接口中返回的未知不一样,
+ 	// 前者是body的xml数据中，后者在header里
+ 	Owner            string         `xml:"Owner"`

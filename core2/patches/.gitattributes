@@ -1,0 +1,2 @@
+# A unified diff prefixes unchanged Go lines with a space before the tab.
+adbc.patch whitespace=-space-before-tab

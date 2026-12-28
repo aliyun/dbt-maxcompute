@@ -1,0 +1,10 @@
+maxcompute_adbc_smoke:
+  target: smoke
+  outputs:
+    smoke:
+      type: maxcompute
+      endpoint: "{{ env_var('MAXCOMPUTE_ENDPOINT') }}"
+      project: "{{ env_var('MAXCOMPUTE_PROJECT') }}"
+      schema: "{{ env_var('MAXCOMPUTE_SCHEMA', '') }}"
+      tunnel_endpoint: "{{ env_var('MAXCOMPUTE_TUNNEL_ENDPOINT', '') }}"
+      threads: 2
