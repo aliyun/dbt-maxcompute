@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+base="$(cd "$(dirname "$0")/.." && pwd)"
+export DBT_ALLOW_EXPERIMENTAL_ADAPTERS=true DISABLE_AUTO_DRIVER_REBUILD=true
+export DBT_SEND_ANONYMOUS_USAGE_STATS=false DBT_DISABLE_VERSION_CHECK=true
+export ADBC_REPOSITORY="$base/lib"
+case "$(uname -s)" in
+    Darwin) export DYLD_LIBRARY_PATH="$base/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" ;;
+    Linux) export LD_LIBRARY_PATH="$base/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+    *) echo 'Unsupported platform' >&2; exit 1 ;;
+esac
+export RUST_LOG="${RUST_LOG:-debug}"
+exec "$base/bin/dbt-oss" "$@"
