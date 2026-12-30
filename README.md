@@ -119,7 +119,7 @@ MaxCompute profiles accept the following fields.
 | `maxqa_fallback`    | Enable server-side fallback to offline when MaxQA cannot handle a query (e.g. DDL).                         | `true`                                |
 | `maxqa_fallback_quota` | Offline quota group name used for fallback. When omitted, the server uses the project default.           | -                                     |
 | `catalog_strict_metadata` | Fail catalog generation when a listed relation stays unreadable after metadata retries, instead of skipping it with a warning. | `false` |
-| `catalog_comments` | Use CatalogAPI for supported table and column comment updates. Set to `false` on a target that cannot reach CatalogAPI; dbt uses SQL for those updates without attempting CatalogAPI. | `true` |
+| `catalog_comments` | Use CatalogAPI for supported table and column comment updates. The initial table read uses one attempt with up to 3 seconds for connection and 5 seconds for socket reads. After a connection error or timeout, subsequent comment updates to that endpoint use SQL for the rest of the dbt invocation. Set to `false` to use SQL from the start. | `true` |
 | `submission_method` | Default Python model submission method. The supported value is `maxframe`. | `maxframe` |
 | `maxframe_quota_name` | Optional quota used by MaxFrame sessions. | Project default |
 | `maxframe_retries` | Number of new-session retries for transient MaxFrame DAG transport failures. | `2` |

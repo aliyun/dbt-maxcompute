@@ -130,6 +130,7 @@ class MaxComputeAdapter(SQLAdapter):
         super().__init__(config, mp_context)
         self.connections: MaxComputeConnectionManager = self.connections
         self._external_catalog = ExternalCatalogMetadata()
+        self._unavailable_comment_endpoints: set[tuple[str, str]] = set()
 
     @available.parse_none
     def export_semantic_package(
@@ -1351,7 +1352,13 @@ class MaxComputeAdapter(SQLAdapter):
         except (ODPSError, OSError, ValueError):
             logger.debug("Could not classify the target catalog before comment update. Using SQL.")
             return False
-        return persist_table_comments(self.get_odps_client(), relation, description, column_dict)
+        return persist_table_comments(
+            self.get_odps_client(),
+            relation,
+            description,
+            column_dict,
+            self._unavailable_comment_endpoints,
+        )
 
     @available
     def add_comment(self, relation: MaxComputeRelation, comment: str) -> str:
