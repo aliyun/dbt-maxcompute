@@ -65,6 +65,7 @@ def make_credentials():
     credentials.maxframe_python_version_check = "warn"
     credentials.maxframe_pythonpack_production = True
     credentials.odps.return_value = MagicMock()
+    credentials.odps.return_value.get_instance.return_value.is_terminated.return_value = True
     return credentials
 
 
@@ -745,8 +746,8 @@ def test_failed_model_stops_session_before_dropping_output(error):
     session = FakeSession()
     session.destroy = lambda: events.append("destroy")
     credentials = make_credentials()
-    credentials.odps.return_value.delete_table.side_effect = (
-        lambda *args, **kwargs: events.append("drop")
+    credentials.odps.return_value.delete_table.side_effect = lambda *args, **kwargs: events.append(
+        "drop"
     )
     helper = MaxFramePythonJobHelper(make_parsed_model(maxframe_retries=0), credentials)
     compiled_code = (
@@ -754,10 +755,16 @@ def test_failed_model_stops_session_before_dropping_output(error):
         f"raise {error}('interrupted')"
     )
     expected_error = KeyboardInterrupt if error == "KeyboardInterrupt" else DbtRuntimeError
-    with patch(
-        "dbt.adapters.maxcompute.python_submissions._load_maxframe_runtime",
-        return_value=(FakeMaxFrame(session), lambda options: capturing_option_context({}, options)),
-    ), pytest.raises(expected_error):
+    with (
+        patch(
+            "dbt.adapters.maxcompute.python_submissions._load_maxframe_runtime",
+            return_value=(
+                FakeMaxFrame(session),
+                lambda options: capturing_option_context({}, options),
+            ),
+        ),
+        pytest.raises(expected_error),
+    ):
         helper.submit(compiled_code)
     assert events == ["destroy", "drop"]
 
@@ -773,10 +780,16 @@ def test_destroy_failure_preserves_tables_and_original_error(error):
         f"raise {error}('original model failure')"
     )
     expected_error = KeyboardInterrupt if error == "KeyboardInterrupt" else DbtRuntimeError
-    with patch(
-        "dbt.adapters.maxcompute.python_submissions._load_maxframe_runtime",
-        return_value=(FakeMaxFrame(session), lambda options: capturing_option_context({}, options)),
-    ), pytest.raises(expected_error, match="original model failure"):
+    with (
+        patch(
+            "dbt.adapters.maxcompute.python_submissions._load_maxframe_runtime",
+            return_value=(
+                FakeMaxFrame(session),
+                lambda options: capturing_option_context({}, options),
+            ),
+        ),
+        pytest.raises(expected_error, match="original model failure"),
+    ):
         helper.submit(compiled_code)
     session.destroy.assert_called_once()
     credentials.odps.return_value.delete_table.assert_not_called()
@@ -789,10 +802,13 @@ def test_retry_does_not_restart_model_while_prior_session_may_live():
     maxframe = SequencedMaxFrame(session, FakeSession("must-not-start"))
     credentials = make_credentials()
     helper = MaxFramePythonJobHelper(make_parsed_model(maxframe_retries=1), credentials)
-    with patch(
-        "dbt.adapters.maxcompute.python_submissions._load_maxframe_runtime",
-        return_value=(maxframe, lambda options: capturing_option_context({}, options)),
-    ), pytest.raises(DbtRuntimeError, match="original transport reset"):
+    with (
+        patch(
+            "dbt.adapters.maxcompute.python_submissions._load_maxframe_runtime",
+            return_value=(maxframe, lambda options: capturing_option_context({}, options)),
+        ),
+        pytest.raises(DbtRuntimeError, match="original transport reset"),
+    ):
         helper.submit(
             "_dbt_maxframe_target_relation = 'analytics.intermediate'\n"
             "raise ConnectionResetError('original transport reset')"
@@ -808,8 +824,74 @@ def test_successful_output_is_retained_when_session_destroy_fails():
     helper = MaxFramePythonJobHelper(make_parsed_model(), credentials)
     with patch(
         "dbt.adapters.maxcompute.python_submissions._load_maxframe_runtime",
-        return_value=(FakeMaxFrame(session), lambda options: capturing_option_context({}, options)),
+        return_value=(
+            FakeMaxFrame(session),
+            lambda options: capturing_option_context({}, options),
+        ),
     ):
         result = helper.submit("_dbt_maxframe_target_relation = 'analytics.final_output'")
     assert result.run_id == session.session_id
     credentials.odps.return_value.delete_table.assert_not_called()
+
+
+def test_retry_waits_for_termination_before_dropping_output_or_starting_new_writer():
+    sessions = SequencedMaxFrame(FakeSession("first"), FakeSession("second"))
+    credentials = make_credentials()
+    odps = credentials.odps.return_value
+    probe = odps.get_instance.return_value.is_terminated
+    probe.side_effect = [False, True, True]
+    events = []
+
+    def waiting(_):
+        assert len(sessions.new_session_kwargs) == 1
+        odps.delete_table.assert_not_called()
+        events.append("waiting")
+
+    odps.delete_table.side_effect = lambda *a, **kw: events.append("drop")
+    helper = MaxFramePythonJobHelper(make_parsed_model(maxframe_retries=1), credentials)
+    with (
+        patch(
+            "dbt.adapters.maxcompute.python_submissions._load_maxframe_runtime",
+            return_value=(sessions, lambda options: capturing_option_context({}, options)),
+        ),
+        patch("dbt.adapters.maxcompute.python_submissions.time.sleep", side_effect=waiting),
+    ):
+        result = helper.submit(
+            "_dbt_maxframe_target_relation = 'analytics.intermediate'\n"
+            "if maxframe_session.session_id == 'first': raise ConnectionResetError('reset')"
+        )
+    assert result.run_id == "second"
+    assert events == ["waiting", "drop"]
+    assert [call.args[0] for call in odps.get_instance.call_args_list] == ["first", "second"]
+    assert probe.call_count == 3
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("status unavailable")])
+def test_unconfirmed_stop_preserves_output_and_prevents_retry(error):
+    first = FakeSession("first")
+    first.destroy = MagicMock()
+    sessions = SequencedMaxFrame(first, FakeSession("never"))
+    credentials = make_credentials()
+    odps = credentials.odps.return_value
+    probe = odps.get_instance.return_value.is_terminated
+    probe.return_value = False
+    probe.side_effect = error
+    helper = MaxFramePythonJobHelper(make_parsed_model(maxframe_retries=1, timeout=2), credentials)
+    with (
+        patch(
+            "dbt.adapters.maxcompute.python_submissions._load_maxframe_runtime",
+            return_value=(sessions, lambda options: capturing_option_context({}, options)),
+        ),
+        patch("dbt.adapters.maxcompute.python_submissions.time.monotonic", side_effect=[0, 2]),
+        pytest.raises(DbtRuntimeError, match="original transport reset"),
+    ):
+        helper.submit(
+            "_dbt_maxframe_target_relation = 'analytics.intermediate'\n"
+            "raise ConnectionResetError('original transport reset')"
+        )
+    first.destroy.assert_called_once()
+    probe.assert_called_once_with(retry=False)
+    assert len(sessions.new_session_kwargs) == 1
+    odps.delete_table.assert_not_called()
+    odps.list_tables.assert_not_called()
+    odps.list_functions.assert_not_called()
