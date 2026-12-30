@@ -211,9 +211,7 @@ def leftover_schemas(created: Optional[List[str]] = None) -> List[str]:
 #: people to the network instead of to their environment.
 CREDENTIAL_FAILURE_MARKERS = (
     "credential",
-    "accesskeyid",
     "access_key",
-    "signature",
     "security_token",
     "sts token",
     "ram role",
@@ -241,6 +239,24 @@ def is_dependency_failure(message: str) -> bool:
 def is_credential_failure(message: str) -> bool:
     lowered = (message or "").lower()
     return any(marker in lowered for marker in CREDENTIAL_FAILURE_MARKERS)
+
+
+def authentication_error_code(exc: BaseException) -> Optional[str]:
+    """A server rejection is different from a local provider returning no credentials."""
+    code = str(getattr(exc, "code", None) or type(exc).__name__)
+    for marker in (
+        "SignatureNotMatch",
+        "SignatureDoesNotMatch",
+        "InvalidAccessKeyId",
+        "InvalidSecurityToken",
+        "SecurityTokenExpired",
+        "AuthenticationRequestExpired",
+    ):
+        if code.lower().split(".")[0] == marker.lower():
+            return code
+        if marker.lower() in str(exc).lower():
+            return marker
+    return None
 
 
 def brief_exception_message(exc: BaseException) -> str:
@@ -282,23 +298,29 @@ def preflight_reason() -> Optional[str]:
             client = odps_client(profile)
             next(iter(client.list_schemas(project)), None)
     except Exception as exc:
+        detail = str(exc)
+        code = authentication_error_code(exc)
+        if code:
+            return (
+                f"authentication rejected for {project} ({code}): "
+                "check the configured identity, signature and credential expiry"
+            )
         message = brief_exception_message(exc)
-        if is_dependency_failure(message):
+        if "two-tier" in detail or "ODPS-0110061" in detail:
+            return (
+                f"project {project} is not a three-tier (schema-enabled) project, "
+                f"which dbt-maxcompute requires: {message}"
+            )
+        if isinstance(exc, ImportError) or is_dependency_failure(detail):
             return (
                 f"the test environment cannot run before contacting {project}: {message} - "
                 "install the adapter and its requirements (pip install -r dev-requirements.txt "
                 "&& pip install -e .) or point PYTHON at that interpreter"
             )
-        if is_credential_failure(message):
+        if is_credential_failure(detail):
             return (
-                f"auth_type={auth_type(profile)} did not resolve a credential before the project "
-                "was contacted: export an access key pair, or point the profile at a credentials "
-                f"file/URI (dynamic providers are attempted during this probe): {message}"
-            )
-        if "two-tier" in message or "ODPS-0110061" in message:
-            return (
-                f"project {project} is not a three-tier (schema-enabled) project, "
-                f"which dbt-maxcompute requires: {message}"
+                f"auth_type={auth_type(profile)} did not resolve a credential: "
+                "check the credentials configured for this profile and its providers"
             )
         return f"project {project} is not reachable with the configured profile: {message}"
     return None

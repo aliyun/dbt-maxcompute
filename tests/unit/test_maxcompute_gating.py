@@ -307,6 +307,38 @@ class TestPreflightVerdict:
         assert "did not resolve a credential" in reason
         assert "not reachable" not in reason
 
+    def test_classify_before_truncating_and_do_not_echo_provider_details(
+        self, tmp_path, monkeypatch
+    ):
+        self._chain_profile_with_env_keys(tmp_path, monkeypatch)
+        self._probe_raises(
+            monkeypatch, RuntimeError("Refresh credentials failed " + "x" * 300 + " private-value")
+        )
+        reason = preflight_reason()
+        assert "did not resolve a credential" in reason
+        assert "private-value" not in reason
+
+    @pytest.mark.parametrize("code", ["SignatureNotMatch", "InvalidAccessKeyId.NotFound"])
+    def test_server_rejection_is_not_missing_credentials(self, tmp_path, monkeypatch, code):
+        from unittest.mock import Mock
+        from odps.errors import ODPSError
+
+        self._chain_profile_with_env_keys(tmp_path, monkeypatch)
+        client = Mock()
+        client.list_schemas.side_effect = ODPSError(
+            "sensitive details", code=code, request_id="test"
+        )
+        monkeypatch.setattr(maxcompute_gating, "odps_client", lambda profile: client)
+        reason = preflight_reason()
+        assert "authentication rejected" in reason and code in reason
+        assert "did not resolve" not in reason and "sensitive details" not in reason
+        client.list_schemas.assert_called_once()
+
+    def test_wrapped_signature_failure(self, tmp_path, monkeypatch):
+        self._chain_profile_with_env_keys(tmp_path, monkeypatch)
+        self._probe_raises(monkeypatch, RuntimeError("SignatureDoesNotMatch: invalid signature"))
+        assert "authentication rejected" in preflight_reason()
+
     def test_unreachable_project_is_not_called_a_credential_problem(self, tmp_path, monkeypatch):
         self._chain_profile_with_env_keys(tmp_path, monkeypatch)
         self._probe_raises(monkeypatch, OSError("[Errno 111] Connection refused"))
@@ -361,8 +393,6 @@ class TestPreflightVerdict:
     def test_marker_classification_is_narrow(self):
         for message in [
             "Refresh credentials failed, cached value is None",
-            "InvalidAccessKeyId.NotFound",
-            "SignatureDoesNotMatch",
             "Client.get_credentials() missing 1 required positional argument",
         ]:
             assert maxcompute_gating.is_credential_failure(message), message
