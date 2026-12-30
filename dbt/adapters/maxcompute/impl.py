@@ -61,6 +61,7 @@ from dbt.adapters.maxcompute.utils import (
     quote_string,
     quote_ref,
     retry_on_transport_error,
+    table_comment_text,
 )
 
 logger = AdapterLogger("MaxCompute")
@@ -908,7 +909,7 @@ class MaxComputeAdapter(SQLAdapter):
                     table_type = "MATERIALIZED_VIEW"
                 else:
                     table_type = "TABLE"
-                table_comment = odps_table.comment
+                table_comment = table_comment_text(odps_table.comment)
                 table_owner = odps_table.owner
                 columns = [
                     (column.name, column.type.name, column.comment)
@@ -1326,13 +1327,13 @@ class MaxComputeAdapter(SQLAdapter):
     @available
     @staticmethod
     def quote_string_literal(value: str) -> str:
-        return "'" + escape_odps_string(value) + "'"
+        return quote_string(value)
 
     @available
     def view_comment_matches(self, relation: MaxComputeRelation, comment: str) -> bool:
         view = self.get_odps_table_by_relation(relation)
         # GetTable escapes view-level comments, leaving apostrophes unescaped.
-        return view is not None and view.comment == escape_odps_string(comment).replace(r"\'", "'")
+        return view is not None and table_comment_text(view.comment) == (comment or None)
 
     @available.parse(lambda *a, **k: False)
     def persist_table_comments_via_catalog(
@@ -1357,6 +1358,8 @@ class MaxComputeAdapter(SQLAdapter):
         """
         Add comment to a relation.
         """
+        if comment is None:
+            return ""
         if relation.is_table:
             sql = f"ALTER TABLE {relation.database}.{relation.schema}.{relation.identifier} SET COMMENT {quote_string(comment)};"
             return sql
@@ -1374,6 +1377,8 @@ class MaxComputeAdapter(SQLAdapter):
         self, relation: MaxComputeRelation, column_name: str, comment: str
     ) -> str:
         """Add a comment to an existing column."""
+        if comment is None:
+            return ""
         table = self.get_odps_table_by_relation(relation)
         if table is not None:
             for column in table.table_schema.columns:

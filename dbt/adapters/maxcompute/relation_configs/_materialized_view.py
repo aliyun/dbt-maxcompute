@@ -9,7 +9,7 @@ from dbt.adapters.maxcompute.relation_configs._base import MaxComputeBaseRelatio
 from dbt.adapters.maxcompute.relation_configs._partition import (
     PartitionConfig,
 )
-from dbt.adapters.maxcompute.utils import quote_string, quote_ref
+from dbt.adapters.maxcompute.utils import quote_string, quote_ref, table_comment_text
 
 
 @dataclass(frozen=True, eq=True, unsafe_hash=True)
@@ -57,7 +57,7 @@ class MaxComputeMaterializedViewConfig(MaxComputeBaseRelationConfig):
             "project": table.project.name,
             "schema": schema_obj.name if schema_obj else "default",
             "lifecycle": table.lifecycle if table.lifecycle and table.lifecycle > 0 else None,
-            "table_comment": table.comment or None,
+            "table_comment": table_comment_text(table.comment),
             "disable_rewrite": not table.is_materialized_view_rewrite_enabled,
             "partition_by": ({"fields": ",".join(partition_fields)} if partition_fields else None),
         }

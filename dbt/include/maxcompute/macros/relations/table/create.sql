@@ -267,7 +267,9 @@ _dbt_maxframe_execute(_dbt_maxframe_sink)
                    {% endif %}
                {% endif %}
            {% endfor %}
-           {{ "COMMENT" }} {{ quote_and_escape(model_columns[c.name].description) }}
+           {% if model_columns[c.name].description %}
+              COMMENT {{ quote_and_escape(model_columns[c.name].description) }}
+           {% endif %}
         {%- endif %}
         {% set ns.needs_comma = true %}  {# 标记后续列需要逗号 #}
     {%- endif %}
@@ -275,8 +277,7 @@ _dbt_maxframe_execute(_dbt_maxframe_sink)
 {%- endmacro %}
 
 {% macro quote_and_escape(input_string) %}
-    {% set escaped_string = input_string | replace("'", "\\'") %}
-    '{{ escaped_string }}'
+    {{- adapter.quote_string_literal(input_string) -}}
 {% endmacro %}
 
 -- Compared to get_table_columns_and_constraints, only the surrounding brackets are deleted
