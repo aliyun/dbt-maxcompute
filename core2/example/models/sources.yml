@@ -1,0 +1,8 @@
+version: 2
+sources:
+  - name: raw
+    database: "{{ var('source_project') }}"
+    schema: "{{ var('source_schema', '') }}"
+    tables:
+      - name: sample
+        identifier: "{{ var('source_table') }}"

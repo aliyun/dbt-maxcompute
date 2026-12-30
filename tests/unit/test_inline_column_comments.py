@@ -459,3 +459,28 @@ def test_persist_docs_keeps_the_existing_fallback(
     macros.alter_relation_comment.assert_called_once_with(relation, VIEW_DOCS["description"])
     macros.alter_column_comment.assert_called_once_with(relation, VIEW_DOCS["columns"])
     macros.run_query.assert_called_once_with("legacy relation comment")
+
+
+def test_seed_load_leaves_docs_to_default_materialization():
+    adapter = adapter_for_docs()
+    adapter.load_dataframe = MacroMock()
+    persist_docs = MacroMock()
+    model = {
+        "database": "test_project",
+        "schema": "default",
+        "alias": "seed",
+        "config": {"column_types": {}, "delimiter": ","},
+    }
+    agate_table = object()
+    macros = render_macros(
+        "materializations/seeds/seeds.sql",
+        adapter=adapter,
+        persist_docs=persist_docs,
+    )
+
+    macros.maxcompute__load_csv_rows(model, agate_table)
+
+    adapter.load_dataframe.assert_called_once_with(
+        "test_project", "default", "seed", agate_table, {}, ","
+    )
+    persist_docs.assert_not_called()

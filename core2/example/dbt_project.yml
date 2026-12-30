@@ -1,0 +1,4 @@
+name: maxcompute_external_live
+version: "1.0.0"
+config-version: 2
+profile: maxcompute_adbc_smoke

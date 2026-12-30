@@ -15,9 +15,10 @@ on:
     tags:
       - 'v*'
 
+  workflow_dispatch:
+
 permissions:
-  contents: write
-  id-token: write  # Required for trusted publishing to PyPI
+  contents: read
 
 defaults:
   run:
@@ -26,6 +27,11 @@ defaults:
 jobs:
   release-tests:
     name: Core, MaxFrame, and UDF Tests
+    if: github.event_name == 'push' || github.ref == 'refs/heads/master'
+    environment: dbt-release-tests
+    permissions:
+      contents: read
+      id-token: write
 
     runs-on: ubuntu-latest
 
@@ -48,18 +54,31 @@ jobs:
           python -m pip --version
           dbt --version
 
-      - name: Prepare MaxCompute test profile
+      - name: Run unit tests
+        run: pytest tests/unit tests/unit_test -q
+
+      - name: Assume the test project role
+        uses: aliyun/configure-aliyun-credentials-action@1e5248c8d5d93a8781ac344a68e19a43341e79e6 # v1.1.0
+        with:
+          oidc-provider-arn: ${{ secrets.ALIBABA_CLOUD_OIDC_PROVIDER_ARN }}
+          role-to-assume: ${{ secrets.ALIBABA_CLOUD_ROLE_ARN }}
+          audience: ${{ secrets.ALIBABA_CLOUD_OIDC_AUDIENCE }}
+          role-session-expiration: 7200
+
+      - name: Validate the MaxCompute test profile
         env:
           DBT_PROFILE_YAML: ${{ secrets.DBT_PROFILE_YAML }}
         run: |
-          test -n "$DBT_PROFILE_YAML"
-          profile_path="$RUNNER_TEMP/dbt_profile.yml"
-          printf '%s\n' "$DBT_PROFILE_YAML" > "$profile_path"
-          chmod 600 "$profile_path"
-          echo "DBT_PROFILE_PATH=$profile_path" >> "$GITHUB_ENV"
-
-      - name: Run unit tests
-        run: pytest tests/unit tests/unit_test -q
+          : "${DBT_PROFILE_YAML:?Configure DBT_PROFILE_YAML in dbt-release-tests}"
+          : "${ALIBABA_CLOUD_SECURITY_TOKEN:?Missing temporary test credentials}"
+          umask 077
+          export DBT_PROFILE_PATH="$RUNNER_TEMP/dbt_profile.yml"
+          printf '%s\n' "$DBT_PROFILE_YAML" > "$DBT_PROFILE_PATH"
+          if ! python tests/maxcompute_gating.py preflight >/dev/null 2>&1; then
+            echo "::error::Check the profile, role permissions and three-tier project in dbt-release-tests."
+            exit 1
+          fi
+          echo "DBT_PROFILE_PATH=$DBT_PROFILE_PATH" >> "$GITHUB_ENV"
 
       - name: Run release functional tests
         run: >-
@@ -72,6 +91,10 @@ jobs:
           DBT_TEST_USER_1: RAM$mc_schema@test.aliyunid.com:test_user_2507
           DBT_TEST_USER_2: RAM$mc_schema@test.aliyunid.com:test_user_2507
           DBT_TEST_USER_3: RAM$mc_schema@test.aliyunid.com:test_user_2507
+
+      - name: Remove the temporary test profile
+        if: always()
+        run: rm -f "$RUNNER_TEMP/dbt_profile.yml"
 
   build:
     name: Build distribution
@@ -97,6 +120,12 @@ jobs:
           python -m pip install --upgrade setuptools wheel build
           python -m pip --version
 
+      - name: Check the release tag against the package version
+        if: github.event_name == 'push'
+        run: |
+          version=$(python -c 'import runpy; print(runpy.run_path("dbt/adapters/maxcompute/__version__.py")["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+
       - name: Build distributions
         run: python -m build
 
@@ -109,7 +138,43 @@ jobs:
           path: dist/
           overwrite: true
 
+  check-pypi:
+    name: Verify PyPI trusted publisher without uploading
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Check token exchange and discard the result
+        shell: python
+        run: |
+          import json, os, urllib.error, urllib.request
+
+          def request(url, headers, data=None):
+              req = urllib.request.Request(url, headers=headers, data=data)
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  return json.load(response)
+
+          jwt = request(
+              os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=pypi",
+              {"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]},
+          )["value"]
+          try:
+              result = request(
+                  "https://pypi.org/_/oidc/mint-token",
+                  {"Content-Type": "application/json"},
+                  json.dumps({"token": jwt}).encode(),
+              )
+          except urllib.error.HTTPError as exc:
+              raise SystemExit(f"PyPI token exchange failed (HTTP {exc.code}). Check the trusted publisher for release.yml and pypi.") from None
+          if not result.get("token"):
+              raise SystemExit("PyPI returned no publishing token")
+
   publish-pypi:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      id-token: write
     name: Publish to PyPI
 
     needs: build
@@ -130,6 +195,9 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
 
   create-github-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     name: Create GitHub Release
 
     needs: publish-pypi

@@ -66,6 +66,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   microbatch model's own SELECT is too late) and partition on it as `timestamp`.
   See `docs/microbatch-support.md`.
 
+## [1.12.3] — 2026-12-28
+
+### Fixed
+
+- Fixed a regression in 1.12.2 that caused `dbt seed` to fail with
+  `'target_relation' is undefined` for non-empty CSV files, even when
+  `persist_docs` was disabled. The default seed materialization now handles
+  documentation once the target relation is available ([#76](https://github.com/aliyun/dbt-maxcompute/issues/76)).
+
 ## [1.12.2] — 2026-12-15
 
 This is the stable release following 1.12.2b6. The same adapter code was
