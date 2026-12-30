@@ -1,27 +1,7 @@
-"""The DATE-event-column refusal is decided by config, so it can be pinned without a server.
+"""A declared DATE partition field produces an informational note for SQL models.
 
-`mc_validate_microbatch_config` runs while the materialization is being built, and the only facts it
-has are the model's own declared `partition_by` and `event_time`. This renders the macro itself with
-Jinja (the `do` extension, as dbt configures it) and a stub `exceptions`, so the truth table below
-runs on a machine with no MaxCompute credentials:
-
-* the refused case is the one that silently writes nothing: the event field is the auto-partition
-  field **and** is declared `date`;
-* the types that work today - `timestamp`, `datetime`, `timestamp_ntz` - must keep compiling, or
-  this would be a regression for every existing model;
-* a `date` partition column that is *not* the event field is a different situation (the window is
-  compared against something else), and a non-auto partition type carries no time semantics at all;
-  neither is refused here.
-
-* the refusal is scoped to SQL models. A MaxFrame Python model binds its window in Python -
-  pandas Timestamp bounds against the event series after ``astype("datetime64[ns]")``,
-  ``relations/table/create.sql:102-116`` - so it never performs the DATE-versus-timestamp-text
-  comparison this message describes; any language other than an explicit ``python`` keeps the
-  check, so an unknown one fails closed rather than silently running empty.
-  Whether the Python path returns the right rows for a DATE column is not measured here.
-
-The end-to-end shape - an empty target behind a successful run - is measured on a real project in
-`tests/functional/adapter/incremental/test_microbatch_date_partition.py`.
+Only the physical type of the upstream event column can stop a batch. The
+session-clock tests exercise that decision separately from the Jinja macro.
 """
 
 from pathlib import Path

@@ -329,10 +329,8 @@ be stale would decide the wrong clock, which is the failure this file is about. 
 in `tests/functional/adapter/incremental/test_microbatch_partition_timezone.py` is the only cost
 measurement here; it is not a benchmark of projects with many upstream relations.
 
-On the adapter's default profile - no `timezone` in the profile, so the session runs on UTC - the two
-readings are the same text: nothing is moved, no clock has to be consulted, and no type lookup
-happens at all. That path is unchanged, and it is what the `TestMicrobatchDefaultUtcSession` cell
-pins.
+On the default UTC session the clock reading stays unchanged. The adapter still checks
+the physical type on every decision so a DATE column is rejected on UTC as well.
 
 If the profile's `timezone` cannot be resolved on the host running dbt, the window is left as
 dbt-core rendered it and a warning is logged: a guessed shift is worse than the known behaviour.
@@ -367,16 +365,11 @@ the text resolves to the **later** instant: the earlier batch's window is empty 
 `[15:00Z, 16:00Z)` is written by neither batch. In `America/New_York` the text resolves to the
 **earlier** instant, so the following batch covers both hours and nothing is lost.
 
-So at a fold, `batch_size: hour` in a DST-observing session either double-covers or drops that one
-hour, depending on the zone - and "depending on the zone" is not something a batch should leave to
-chance. This is why the batch is **refused** rather than warned about: a warning still submits an
-`insert overwrite` that selects no rows and reports success, which is the same shape as the bug this
-page documents. The run raises, naming the wall clock both ends collapsed to and the ways out -
-leave `timezone` unset (UTC), pin a fixed-offset zone, or use a coarser `batch_size`. Day-granularity
-batches never hit it in the zones measured here, where a UTC midnight boundary is 20:00/19:00 in New
-York and midnight in Sydney, never the folded hour. A naive (`timestamp_ntz`) field is not refused on
-a fold day at all: its two boundaries stay on the UTC reading, so they remain two distinct texts -
-which is the case a blanket "a non-UTC session is unsafe" rule would have failed.
+The adapter rejects any instant-bearing window with a boundary in the repeated hour.
+This includes isolated replays of either adjacent batch. For example, starting a replay
+at 06:00Z in New York would also read the preceding hour. Use UTC or a fixed offset
+for that run. A window spanning the transition with unambiguous endpoints remains valid.
+A `timestamp_ntz` field keeps its UTC reading.
 
 A collapsed text has one other cause, and it is not a fold: a window whose two ends are the *same*
 instant. `--sample` given as a dict is not ordering-checked by dbt-core, so a zero-width sample window

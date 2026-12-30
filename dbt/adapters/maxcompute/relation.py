@@ -81,48 +81,27 @@ def _session_zone(name: str) -> Optional[tzinfo]:
         return None
 
 
-def session_boundary_text(moment: datetime) -> Optional[str]:
-    """The batch boundary as the session clock will parse it back into the instant dbt meant.
-
-    Two properties of the text matter, and one thing decides both - the session timezone:
-
-    * **no offset suffix.** dbt-core renders a UTC ``datetime``, so its text reads
-      ``2025-05-01 00:00:00+00:00``. MaxCompute compares that against ``timestamp`` and
-      ``timestamp_ntz`` columns, but a ``datetime`` column accepts ``yyyy-mm-dd hh:mi:ss`` and
-      nothing else, and the batch dies at physical-plan time before reading a row
-      (``ODPS-0121095``);
-    * **the session's own reading of that instant.** A timestamp string is parsed on the session
-      timezone, while the partitions the batch overwrites come from ``trunc_time()``, which cuts
-      UTC. On a UTC session the two readings are the same text, so stating the instant with no
-      offset moves nothing. On a session that pinned ``Asia/Shanghai`` the same instant has to be
-      written ``2025-05-01 08:00:00`` for the server to read it back as ``2025-05-01 00:00:00`` UTC;
-      written as dbt-core does, the window starts eight hours early, reaches into its neighbour's
-      partition, and the later ``insert overwrite`` erases rows the earlier batch had written.
-
-    A zone is judged at the instant of this boundary rather than by its name or a fixed date, so a
-    zone that is UTC in January and UTC+1 in July gets the summer shift, not the winter one.
-
-    Returns ``None`` when the session clock cannot be stated from here: nothing pinned (the
-    project's own default applies, unknowable locally), a value that is not a zone name, or a name
-    this host cannot resolve. The caller then keeps dbt-core's rendering - a guessed shift is
-    worse than the known behaviour.
-    """
+def _session_timezone() -> Optional[tzinfo]:
+    """Use the clock submitted by PyODPS, or None for an unknown project default."""
     pinned = options.local_timezone
     if pinned is None:
-        return None  # nothing pinned here: the project's own default applies, unknowable locally
+        return None
     if not pinned:
-        # The adapter's default: ``MaxComputeCredentials._get_odps`` leaves pyodps' value falsey,
-        # and pyodps then submits ``odps.sql.timezone=Etc/GMT`` with every statement.
-        return session_wall_clock(_utc_moment(moment))
+        return timezone.utc
     if not isinstance(pinned, str):
         return None
-    utc_aware = _utc_moment(moment)
     if pinned.strip().lower() in _UTC_SESSION_NAMES:
-        return session_wall_clock(utc_aware)
-    zone = _session_zone(pinned)
-    if zone is None:
-        return None
-    return session_wall_clock(utc_aware.astimezone(zone), zone)
+        return timezone.utc
+    return _session_zone(pinned)
+
+
+def _ambiguous_boundary(local: datetime, zone: tzinfo) -> bool:
+    """The instant is real, but its offset-free SQL literal may name two instants."""
+    localize = getattr(zone, "localize", None)
+    if localize is not None:  # pytz does not implement PEP 495 fold.
+        wall = local.replace(tzinfo=None)
+        return localize(wall, is_dst=True).utcoffset() != localize(wall, is_dst=False).utcoffset()
+    return local.replace(fold=0).utcoffset() != local.replace(fold=1).utcoffset()
 
 
 #: The physical types MaxCompute parses with the *session* clock. `trunc_time()`, which cuts this
@@ -301,7 +280,7 @@ class MaxComputeRelation(BaseRelation):
         makes the text right is the **physical type of that field on the relation being read**:
 
         * `timestamp` / `datetime` are parsed on the session clock, so the instant has to be
-          restated as the session's own reading of it (`session_boundary_text`) - otherwise a
+          restated as the session's own reading of it (`session_wall_clock`) - otherwise a
           non-UTC session's window reaches into its neighbour's `trunc_time()` partition and the
           next `insert overwrite` erases rows the previous batch wrote;
         * `timestamp_ntz` carries no clock and is compared as written, so the window stays on the
@@ -342,49 +321,29 @@ class MaxComputeRelation(BaseRelation):
             raise self._refuse(
                 self._date_event_column_message(event_time_filter.field_name, boundaries)
             )
-        readings = []
-        for boundary, _operator in boundaries:
-            shifted = session_boundary_text(boundary)
-            if shifted is None:
-                # A session clock this cannot state the window on. On a `DATE` column this point is
-                # already unreachable (refused above); reaching here means the type could not be
-                # verified at all, so dbt-core's rendering is left alone. That compatibility path is
-                # *unverified*, not DATE-safe, and the unit cases pin it as such.
-                return base
-            readings.append((shifted, session_wall_clock(_utc_moment(boundary))))
+        zone = _session_timezone()
+        if zone is None:
+            return base
+
+        instants = [_utc_moment(boundary) for boundary, _ in boundaries]
+        if len(instants) == 2 and instants[0] == instants[1]:
+            raise self._refuse(self._empty_window_message(session_wall_clock(instants[0], zone)))
 
         parts = []
-        chosen = []
-        for (shifted, utc_text), (_boundary, operator) in zip(readings, boundaries):
-            if kind == "naive" and shifted != utc_text:
-                text = utc_text  # a naive field has no session clock to move it onto
-            else:
-                text = shifted
-            if kind == "unknown" and shifted != utc_text:
+        for instant, (boundary, operator) in zip(instants, boundaries):
+            local = instant if kind == "naive" else instant.astimezone(zone)
+            text = session_wall_clock(local)
+            # A replay can start or end at a repeated hour without ever running the
+            # batch whose two ends collapse. Check each endpoint independently.
+            if kind != "naive" and _ambiguous_boundary(local, zone):
+                raise self._refuse(self._folded_window_message(text))
+            if kind == "unknown" and text != session_wall_clock(instant):
                 raise self._refuse(
-                    self._unverifiable_clock_message(event_time_filter.field_name, _boundary, text)
+                    self._unverifiable_clock_message(event_time_filter.field_name, boundary, text)
                 )
-            chosen.append(text)
             parts.append(f"{event_time_filter.field_name} {operator} '{text}'")
 
-        if len(chosen) == 2 and chosen[0] == chosen[1]:
-            # A half-open window whose two ends state the same wall clock selects no rows, so
-            # running it would write nothing and report success - the shape this file exists to
-            # remove. Two different situations produce it and they need different advice, so the
-            # instants themselves are compared, not just the text:
-            #   * same instant at both ends: an empty window, which only `--sample` in its dict
-            #     form can hand over (SampleWindow.from_dict does not order-check, and Core's
-            #     truncate(start) == ceiling(end) then yields a zero-width batch; the CLI already
-            #     refuses `--event-time-start >= --event-time-end`);
-            #   * distinct instants: the session is inside a DST fold, where the hour is repeated
-            #     and which neighbour batch covers it (if any) depends on how the server resolves
-            #     the repeated text (measured: America/New_York takes the earlier instant,
-            #     Australia/Sydney the later one, so there the hour is written by no batch).
-            if _utc_moment(boundaries[0][0]) == _utc_moment(boundaries[1][0]):
-                raise self._refuse(self._empty_window_message(chosen[0]))
-            raise self._refuse(self._folded_window_message(chosen[0]))
-
-        return " and ".join(parts) if parts else base
+        return " and ".join(parts)
 
     def _refuse(self, message: str) -> DbtRuntimeError:
         """Log the reason, then hand back the error to raise.
@@ -505,15 +464,10 @@ class MaxComputeRelation(BaseRelation):
 
     def _folded_window_message(self, text: str) -> str:
         return (
-            "MaxCompute refuses to write this microbatch batch: both of its boundaries read as the "
-            "same wall clock '%s' on this session (`timezone: %s`), because the session is inside a "
-            "daylight-saving fold, and a half-open window cannot be stated there. Writing anyway "
-            "would select no rows and report success, and the hour this batch was meant to cover "
-            "ends up written by its neighbour or by no batch at all - which side depends on the "
-            "zone (measured: America/New_York resolves the repeated text to the earlier instant, "
-            "Australia/Sydney to the later one). For models on a DST-observing session timezone, "
-            "leave `timezone` unset (the session then runs on UTC) or pin a fixed-offset zone; a "
-            "coarser `batch_size` also avoids the repeated hour." % (text, options.local_timezone)
+            "MaxCompute refuses to write this microbatch batch: the boundary '%s' occurs twice "
+            "during a daylight-saving fold in timezone %s. The SQL literal could select rows "
+            "from an adjacent partition. Leave timezone unset (UTC) or use a fixed-offset zone."
+            % (text, options.local_timezone)
         )
 
     @property

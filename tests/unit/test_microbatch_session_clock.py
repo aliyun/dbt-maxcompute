@@ -255,6 +255,33 @@ class TestDSTFoldWindowIsRefused:
             )
         assert "2025-04-06 02:00:00" in str(refused.value)
 
+    @pytest.mark.parametrize(
+        "zone,day,start,end",
+        [
+            ("America/New_York", (2025, 11, 2), 4, 5),
+            ("America/New_York", (2025, 11, 2), 6, 7),
+            ("Australia/Sydney", (2025, 4, 5), 14, 15),
+            ("Australia/Sydney", (2025, 4, 5), 16, 17),
+            ("Europe/London", (2025, 10, 26), 1, None),
+            ("Europe/London", (2025, 10, 26), None, 1),
+        ],
+    )
+    @pytest.mark.parametrize("use_pytz", [False, True])
+    def test_replaying_only_a_neighbor_rejects_either_ambiguous_boundary(
+        self, session_clock, monkeypatch, zone, day, start, end, use_pytz
+    ):
+        options.local_timezone = zone
+        if use_pytz:
+            monkeypatch.setattr(relation_module, "_session_zone", pytz.timezone)
+        bounds = dict(
+            start=None if start is None else datetime(*day, start, tzinfo=pytz.UTC),
+            end=None if end is None else datetime(*day, end, tzinfo=pytz.UTC),
+        )
+        for kind in ("timestamp", "datetime"):
+            with pytest.raises(DbtRuntimeError, match="daylight-saving fold"):
+                _render(**bounds, column_type=kind)
+        assert _render(**bounds, column_type="timestamp_ntz")
+
     def test_a_naive_field_is_not_refused_on_a_fold_day(self, session_clock):
         """The fold only collapses text that was moved: a naive field is stated on UTC either way.
 

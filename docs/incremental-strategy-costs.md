@@ -114,8 +114,9 @@ upstream relation without that config can be scanned in full every batch.
 Set `begin` and `lookback` to cover the required history and late arrivals.
 Inspect a small bounded backfill before expanding the date range, and verify
 that adjacent windows write disjoint partitions with your profile timezone.
-In the documented SQL timezone case, overlapping writes can silently remove
-rows. For Python models, the MaxFrame window applies to the returned
+SQL batches reject ambiguous daylight-saving boundaries. If the host cannot
+resolve the session timezone, the original filter is retained and overlapping
+writes can still remove rows. For Python models, the MaxFrame window applies to the returned
 DataFrame. Check whether the underlying computation also benefits from
 filtering. [Microbatch behavior on MaxCompute](microbatch-support.md) ·
 [dbt batch filtering](https://docs.getdbt.com/docs/build/incremental-microbatch)

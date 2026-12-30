@@ -36,10 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     informational note on the console - logged, not warned, because dbt escalates a JinjaLogWarning
     to an error under `--warn-error` and that would put the YAML back in charge of the run;
   * on a non-UTC session, a batch whose window cannot be stated on a verifiable
-    type now fails instead of guessing, as does a batch whose two boundaries
-    collapse to the same wall clock inside a daylight-saving fold - both used to
-    select no rows and report success. `date` event columns fall in the first
-    group: still a separate limitation, but no longer a silent one.
+    type now fails instead of guessing, as does a batch whose start or end is
+    ambiguous during a daylight-saving fold, including a replay of an adjacent hour.
   Where this cannot state the session clock at all (nothing pinned, a value that
   is not a zone name, or a name the host cannot resolve) the window is left
   exactly as dbt-core rendered it.
