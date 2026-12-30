@@ -1,13 +1,17 @@
 import json
+import socket
+import time
 from copy import deepcopy
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from dbt.adapters.events.logging import AdapterLogger
 from dbt_common.exceptions import DbtRuntimeError
-from odps import ODPS
+from dbt_common.invocation import get_invocation_id
+from odps import ODPS, options
 from odps.errors import ODPSError
 from odps.rest import RestClient
+from requests import exceptions as http
 
 from dbt.adapters.maxcompute.relation import MaxComputeRelation
 
@@ -122,11 +126,24 @@ def _etag_conflict(error: Exception) -> bool:
     )
 
 
+def _failure_reason(error: BaseException) -> str:
+    # Requests wraps resolver failures. Avoid logging raw URLs or response bodies.
+    cause: Optional[BaseException] = error
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, socket.gaierror):
+            return "DNS resolution failed"
+        cause = cause.__cause__ or cause.__context__
+    return type(error).__name__
+
+
 def persist_table_comments(
     odps: ODPS,
     relation: MaxComputeRelation,
     description: Optional[str],
     column_dict: dict[str, dict[str, Any]],
+    unavailable_endpoints: set[tuple[str, str]],
 ) -> bool:
     """Persist native table comments, or return False when SQL should handle the request."""
     column_descriptions = {
@@ -142,6 +159,9 @@ def persist_table_comments(
     if not project or not identifier:
         return False
 
+    started = time.monotonic()
+    host = "unknown"
+    key = None
     try:
         catalog = getattr(odps, "catalog_rest", None)
         if catalog is None:
@@ -149,16 +169,36 @@ def persist_table_comments(
         with_retry_enabled = getattr(catalog, "with_retry_enabled", None)
         if not callable(with_retry_enabled):
             return False
-        # Check the result of an uncertain write before any replay.
-        writer = with_retry_enabled(False)
+        endpoint = catalog.endpoint.rstrip("/")
+        host = urlsplit(endpoint).hostname or "unknown"
+        key = (get_invocation_id(), endpoint)
+        if key in unavailable_endpoints:
+            logger.debug(f"Skipping unreachable Catalog endpoint {host}. Using SQL.")
+            return False
+
+        # Probe once before writing. Keep the original client for conflict and
+        # uncertain-write readback, where falling through to SQL would be unsafe.
+        no_retry = with_retry_enabled(False)
         url = (
-            f"{catalog.endpoint.rstrip('/')}{_CATALOG_PATH}"
+            f"{endpoint}{_CATALOG_PATH}"
             f"/projects/{quote(project, safe='')}/schemas/{quote(relation.schema or 'default', safe='')}"
             f"/tables/{quote(identifier, safe='')}"
         )
-        table = catalog.get(url).json()
-    except (ODPSError, OSError, ValueError):
-        logger.debug("Catalog table metadata unavailable before comment update. Using SQL.")
+        timeout = (min(options.connect_timeout, 3), min(options.read_timeout, 5))
+        table = no_retry.get(url, timeout=timeout).json()
+    except (ODPSError, OSError, ValueError) as error:
+        if key is not None and isinstance(
+            error,
+            (http.ConnectionError, http.Timeout, ConnectionError, TimeoutError, socket.gaierror),
+        ):
+            unavailable_endpoints.add(key)
+        status = getattr(error, "status_code", None)
+        logger.debug(
+            "Catalog table metadata unavailable before comment update. Using SQL. "
+            f"host={host} error={_failure_reason(error)} "
+            f"status={status if isinstance(status, int) else 'unknown'} "
+            f"elapsed={time.monotonic() - started:.3f}s"
+        )
         return False
 
     retried_conflict = False
@@ -172,7 +212,7 @@ def persist_table_comments(
             return True
 
         try:
-            updated = writer.put(
+            updated = no_retry.put(
                 url,
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 headers={"Content-Type": "application/json"},

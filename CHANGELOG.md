@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Avoid repeated network waits when CatalogAPI is unreachable during
+  `persist_docs`. The initial metadata read uses short timeouts and no
+  transport retries. After a connection failure or timeout, later comment
+  updates on the same endpoint use SQL for the rest of the invocation.
+
 - Microbatch models on a profile that pins a non-UTC `timezone` no longer lose
   rows between adjacent batches. MaxCompute parses a timestamp string on the
   session timezone while the batch's partitions come from `trunc_time()`, which
