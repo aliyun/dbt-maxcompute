@@ -95,6 +95,7 @@ jaffle_shop: # this needs to match the profile in your dbt_project.yml file
       project: dbt-example # Replace this with your project name
       schema: default # Replace this with schema name, e.g. dbt_bilbo
       endpoint: http://service.cn-shanghai.maxcompute.aliyun.com/api # Replace this with your maxcompute endpoint
+      # catalog_endpoint: https://catalog.example.com  # Optional CatalogAPI override for this target
       auth_type: access_key
       access_key_id: XXX # Replace this with your accessId(ak)
       access_key_secret: XXX # Replace this with your accessKey(sk)
@@ -113,6 +114,7 @@ MaxCompute profiles accept the following fields.
 | `access_key_secret` | Access Key Secret used for authentication.                                                                  | **Required if using access key auth** |
 | `timezone`          | The Timezone used for MaxCompute.                                                                           | `"GMT"`                               |
 | `tunnel_endpoint`   | The tunnel endpoint URL used to fetch result from MaxCompute.                                               | **Auto detected by endpoint**         |
+| `catalog_endpoint` | Override the PyODPS CatalogAPI base URL for this target, for example when a VPC cannot reach the discovered address. This leaves `endpoint` and `tunnel_endpoint` unchanged. | PyODPS checks `options.catalog.endpoint`, then `ODPS_CATALOG_ENDPOINT`, then auto-discovery. |
 | `idempotent_submission` | Retry interrupted offline SQL submissions with the same MaxCompute Job Guid. Disable for targets without server-side deduplication. | `true` |
 | `execution_mode`    | SQL execution engine. `"offline"` uses the standard batch engine; `"maxqa"` routes queries through MaxQA (MCQA V2) for interactive acceleration. | `"offline"` |
 | `quota_name`        | Interactive quota group name for MaxQA. When omitted, the server returns a default connection (if available). | -                                     |

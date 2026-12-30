@@ -134,6 +134,7 @@ class MaxComputeCredentials(Credentials):
     enable_imds_v2: Optional[bool] = False
     metadata_token_duration: Optional[int] = 21600
     sts_endpoint: Optional[str] = None
+    catalog_endpoint: Optional[str] = None
 
     _ALIASES = {
         "project": "database",
@@ -191,6 +192,7 @@ class MaxComputeCredentials(Credentials):
             account=account,
             project=self.database,
             endpoint=self.endpoint,
+            catalog_endpoint=self.catalog_endpoint,
         )
         o.schema = self.schema
 
