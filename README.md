@@ -13,7 +13,7 @@
 Welcome to the **dbt-maxCompute** repository! This project aims to extend the capabilities of **dbt** (data build tool)
 for users of Alibaba MaxCompute, a cutting-edge data processing platform.
 
-For dbt Core 2.0.15, see the [experimental source build and DLF/Paimon example](core2/README.md). It runs alongside the Python adapter.
+For the [dbt Core 2.0.15 CLI preview and DLF/Paimon example](core2/README.md), use `pip install dbt-maxcompute==2.0.0a1` in a new virtual environment. Keep dbt 1.x in its own environment.
 
 ## What is dbt?
 

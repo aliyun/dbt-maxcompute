@@ -1,8 +1,24 @@
 # MaxCompute for dbt Core 2.0.15
 
-This experimental source distribution builds a separate Rust CLI and Go ADBC library. Keep existing dbt 1.x virtual environments, profiles and project copies in place. Use the wrapper by absolute path for Core 2. PyPI installation instructions in the parent directory apply to 1.x.
+This CLI preview includes a matching MaxCompute ADBC driver. Keep dbt 1.x in a separate virtual environment. The two versions both install the `dbt` command.
 
-## Build and check
+## Install the preview wheel
+
+Use Python 3.10+ on Linux with glibc 2.28+ (x86_64 or ARM64), macOS 13+ (Intel or Apple Silicon), or Windows x64.
+
+```sh
+export BUILD="$HOME/dbt-mc-core2-preview"
+python -m venv "$BUILD"
+source "$BUILD/bin/activate"
+python -m pip install dbt-maxcompute==2.0.0a1
+dbt --version
+```
+
+On Windows use `python -m venv .venv` and `.venv\Scripts\Activate.ps1` in PowerShell. Run the same pip and dbt commands after activation. The Windows CLI requires the x64 Visual C++ runtime (VCRUNTIME140.dll). The CLI reports dbt-oss 2.0.15. The preview omits the Python adapter API and embedded web UI. For dbt 1.x use `dbt-maxcompute<2` in a separate environment.
+
+Skip the source build when using a wheel. To run the example below, start in the repository's `core2` directory. After activation you can use `dbt` in place of `"$BUILD/bin/dbt"`. For packaging instructions see [Building wheels](wheel/BUILD.md).
+
+## Optional source build and check
 
 Use a new directory on a development machine with Git, Bash, a C/C++ toolchain, Rust 1.96 with Cargo, Go 1.27, protoc and Python 3. The build needs network access to GitHub, Go modules and crates.io. Allow ample disk space for a Rust development build. Run from this directory.
 
