@@ -236,6 +236,17 @@ class MaxFramePythonJobHelper(PythonJobHelper):
         tagged_dataframe = dataframe.assign(**{cls._SENTINEL_COLUMN: False})
         return md.concat([tagged_dataframe, sentinel], ignore_index=True)
 
+    @staticmethod
+    def _wait_for_stopped_instance(odps_entry: Any, session_id: str, timeout: int) -> None:
+        # A successful stop request can precede termination of the remote writer.
+        deadline = time.monotonic() + min(timeout, 30)
+        instance = odps_entry.get_instance(session_id)
+        while not instance.is_terminated(retry=False):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"MaxFrame instance {session_id} is still running")
+            time.sleep(min(1.0, remaining))
+
     def submit(self, compiled_code: str) -> MaxFrameSubmissionResult:
         maxframe, maxframe_option_context = _load_maxframe_runtime()
         self._check_local_maxframe_python_version()
@@ -248,18 +259,23 @@ class MaxFramePythonJobHelper(PythonJobHelper):
         temporary_relations: list[str] = []
         succeeded = False
 
+        stop_attempted: set[int] = set()
+
         def destroy_active_session(active_session: Any) -> None:
-            if not any(item is active_session for item in active_sessions):
+            if id(active_session) in stop_attempted:
                 return
+            stop_attempted.add(id(active_session))
+            active_id = "<unknown>"
             try:
+                active_id = str(active_session.session_id)
                 active_session.destroy()
-                logger.debug(f"Destroyed MaxFrame session: {active_session.session_id}")
+                self._wait_for_stopped_instance(odps_entry, active_id, timeout)
             except Exception as cleanup_exc:
                 logger.warning(
-                    f"Failed to destroy MaxFrame session "
-                    f"{active_session.session_id}: {cleanup_exc}"
+                    f"Could not confirm termination of MaxFrame session {active_id}: {cleanup_exc}"
                 )
                 return
+            stop_attempted.discard(id(active_session))
             active_sessions[:] = [item for item in active_sessions if item is not active_session]
 
         try:
@@ -323,6 +339,9 @@ class MaxFramePythonJobHelper(PythonJobHelper):
                         if retry_number == retries or not self._is_transient_maxframe_error(exc):
                             raise
                         destroy_active_session(session)
+                        if active_sessions:
+                            # Preserve the original failure while a remote writer may live.
+                            raise
                         self._cleanup_failed_relation(namespace, odps_entry)
                         logger.warning(
                             "MaxFrame transport or service failed while building or "
@@ -345,19 +364,21 @@ class MaxFramePythonJobHelper(PythonJobHelper):
                 f"MaxFrame model {self._parsed_model.get('unique_id', '')} failed: {exc}"
             ) from exc
         finally:
-            if not succeeded and odps_entry is not None:
-                self._cleanup_failed_relation(namespace, odps_entry)
-            if odps_entry is not None:
+            for active_session in reversed(active_sessions):
+                destroy_active_session(active_session)
+            # Stop the remote session before dropping tables that its DAG can
+            # still write. This also applies when execution is interrupted.
+            if active_sessions:
+                logger.warning(
+                    "Retaining MaxFrame output and temporary tables because session "
+                    "destruction was not confirmed; stop the logged sessions before "
+                    "retrying cleanup."
+                )
+            elif odps_entry is not None:
+                if not succeeded:
+                    self._cleanup_failed_relation(namespace, odps_entry)
                 for temporary_relation in reversed(temporary_relations):
                     self._delete_relation_with_retry(temporary_relation, odps_entry)
-            destroyed_session_objects = set()
-            for active_session in reversed(active_sessions):
-                session_object_id = id(active_session)
-                if session_object_id in destroyed_session_objects:
-                    continue
-                destroyed_session_objects.add(session_object_id)
-                destroy_active_session(active_session)
-            if odps_entry is not None:
                 model_schema = self._parsed_model.get("schema") or self._credentials.schema
                 # Retry sessions are destroyed and removed from active_sessions
                 # before finally runs, but their server-side objects still need
