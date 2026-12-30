@@ -1,9 +1,11 @@
+import re
 import time
 import functools
-from typing import Callable, TypeVar
+from typing import Callable, Optional, TypeVar
 
 from dbt.adapters.events.logging import AdapterLogger
 from odps.errors import ODPSError, NoSuchObject
+from odps.utils import escape_odps_string
 
 from pathlib import Path
 
@@ -21,8 +23,19 @@ def _dbt_maxcompute_version() -> str:
 
 
 def quote_string(value: str) -> str:
-    value = value.replace("'", "\\'")
-    return f"'{value}'"
+    return "'" + escape_odps_string(value) + "'"
+
+
+# Native GetTable escapes table descriptions only. Decode one layer so that
+# a literal backslash followed by "n" cannot become a newline on the next read.
+_COMMENT_CHARS = {escape_odps_string(ch): ch for ch in '\\"\n\r\t\b\0'}
+_COMMENT_ESCAPE = re.compile("|".join(map(re.escape, _COMMENT_CHARS)))
+
+
+def table_comment_text(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    return _COMMENT_ESCAPE.sub(lambda match: _COMMENT_CHARS[match[0]], raw)
 
 
 def quote_ref(value: str) -> str:

@@ -282,6 +282,7 @@ def test_non_contract_table_keeps_legacy_comments_when_persist_docs_is_off():
     macros = render_macros(
         CREATE_TABLE,
         config=model_config("table", columns=False),
+        adapter=adapter_for_docs(),
         model={"columns": {"id": {"constraints": [], "description": "Customer ID"}}},
         get_column_schema_from_query=MacroMock(
             return_value=[SimpleNamespace(name="id", dtype="bigint")]
@@ -484,3 +485,59 @@ def test_seed_load_leaves_docs_to_default_materialization():
         "test_project", "default", "seed", agate_table, {}, ","
     )
     persist_docs.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_non_contract_comment_preserves_special_characters(enabled):
+    description = 'Owner\'s "订单"\nC:\\source\\'
+    macros = render_macros(
+        CREATE_TABLE,
+        config=model_config("table", columns=enabled),
+        adapter=adapter_for_docs(),
+        model={"columns": {"id": {"constraints": [], "description": description}}},
+        get_column_schema_from_query=MacroMock(
+            return_value=[SimpleNamespace(name="id", dtype="bigint")]
+        ),
+    )
+    ddl = macros.mc_create_table_ddl(TABLE, SQL, None, None, None, None)
+    literal = r"""'Owner\'s \"订单\"\nC:\\source\\'"""
+    assert "COMMENT " + literal in ddl
+    assert literal in adapter_for_docs().add_comment(TABLE, description)
+
+
+def test_missing_comments_do_not_generate_ddl():
+    adapter = adapter_for_docs()
+    assert adapter.add_comment(TABLE, None) == ""
+    assert adapter.add_comment_to_column(TABLE, "id", None) == ""
+
+
+def test_native_metadata_decodes_relation_comment_only_once():
+    from dbt.adapters.maxcompute.relation_configs._materialized_view import (
+        MaxComputeMaterializedViewConfig,
+    )
+
+    raw = r"""Owner's \"订单\"\nC:\\new\\n\q"""
+    description = 'Owner\'s "订单"\nC:\\new\\n\\q'
+    column = SimpleNamespace(name="id", type=SimpleNamespace(name="bigint"), comment=r"\n")
+    table = SimpleNamespace(
+        name="orders",
+        project=SimpleNamespace(name="test_project"),
+        get_schema=lambda: None,
+        lifecycle=None,
+        is_virtual_view=False,
+        is_materialized_view=True,
+        is_materialized_view_rewrite_enabled=True,
+        comment=raw,
+        owner="owner",
+        table_schema=SimpleNamespace(simple_columns=[column], partitions=[]),
+    )
+    adapter = adapter_for_docs()
+    adapter.get_odps_client = MacroMock()
+    adapter.get_odps_table_by_relation = MacroMock(return_value=table)
+    adapter._external_catalog = SimpleNamespace(is_bound=lambda *args: False)
+    row = adapter._get_one_catalog_by_relations(
+        None, [TABLE], frozenset({(TABLE.project, TABLE.schema)})
+    ).rows[0]
+    assert row["table_comment"] == description
+    assert row["column_comment"] == r"\n"
+    assert MaxComputeMaterializedViewConfig.parse_mc_table(table)["table_comment"] == description
