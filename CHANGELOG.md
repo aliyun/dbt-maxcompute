@@ -12,7 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.4] — 2026-12-30
+
 ### Fixed
+
+- Preserve native table and column comments containing escaped characters
+  and keep non-contract table creation compatible with existing models.
+- Wait for MaxFrame jobs to terminate before retrying or cleaning up
+  failed output.
 
 - Avoid repeated network waits when CatalogAPI is unreachable during
   `persist_docs`. The initial metadata read uses short timeouts and no
